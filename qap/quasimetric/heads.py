@@ -36,7 +36,8 @@ class IQEHead(nn.Module):
         assert in_dim % dim_per_component == 0
         self.k = in_dim // dim_per_component
         self.dpc = dim_per_component
-        self.raw_alpha = nn.Parameter(torch.zeros(()))        # sigmoid(0) = 0.5 max / 0.5 mean
+        # as torchqmet's MaxMean reduction: raw alpha starts at -1 (sigmoid(-1) = 0.27 max, 0.73 mean)
+        self.raw_alpha = nn.Parameter(torch.full((), -1.0))
 
     def forward(self, zx: torch.Tensor, zy: torch.Tensor) -> torch.Tensor:
         zx, zy = torch.broadcast_tensors(zx, zy)
@@ -47,14 +48,17 @@ class IQEHead(nn.Module):
 
 
 class MRNHead(nn.Module):
-    def __init__(self, in_dim: int = 2048, sym_dim: int = 256, asym_dim: int = 256):
+    """As torchqmet.MRNFixed (sym_p = 1): two Linear-ReLU-Linear projectors (176 -> 16),
+    d = sqrt(mean_i (sym(x)-sym(y))_i^2) + relu(max_j (asym(x)-asym(y))_j)."""
+
+    def __init__(self, in_dim: int = 2048, hidden: int = 176, out: int = 16):
         super().__init__()
-        self.sym = nn.Sequential(nn.Linear(in_dim, 512), nn.GELU(), nn.Linear(512, sym_dim))
-        self.asym = nn.Sequential(nn.Linear(in_dim, 512), nn.GELU(), nn.Linear(512, asym_dim))
+        self.sym = nn.Sequential(nn.Linear(in_dim, hidden), nn.ReLU(), nn.Linear(hidden, out))
+        self.asym = nn.Sequential(nn.Linear(in_dim, hidden), nn.ReLU(), nn.Linear(hidden, out))
 
     def forward(self, zx, zy):
         zx, zy = torch.broadcast_tensors(zx, zy)
-        ds = torch.sqrt(((self.sym(zx) - self.sym(zy)) ** 2).sum(-1) + 1e-8)
+        ds = torch.sqrt(((self.sym(zx) - self.sym(zy)) ** 2).mean(-1) + 1e-8)
         da = F.relu(self.asym(zx) - self.asym(zy)).max(-1).values
         return ds + da
 

@@ -174,6 +174,11 @@ def main() -> None:
         groups[f"source:{src}"] = T["source"] == i
     for r in np.unique(rev):
         groups[f"reversibility:{r}"] = rev == r
+    # planner_mid triples have no start image, so visual cosine is a constant there: compare
+    # against it only where both images exist
+    has_img = T["has_img"].astype(bool) if "has_img" in T else np.zeros(len(y), bool)
+    groups["has_img"] = has_img
+    groups["has_img:held_out"] = has_img & (groups["split:calibration"] | groups["split:test"])
 
     results: Dict[str, Dict] = {}
     scores: Dict[str, np.ndarray] = {}
@@ -206,15 +211,19 @@ def main() -> None:
         summary["selection"] = dict(candidates=[a, b], calibration_pr_auc={a: pa, b: pb},
                                     chosen=a if (pb != pb or pa >= pb) else b)
     if "visual_cosine" in scores:
-        heldout = groups["split:calibration"] | groups["split:test"]
+        heldout = groups["has_img:held_out"]
         best = summary.get("selection", {}).get("chosen") or next((n for n in scores if n != "visual_cosine" and "[" not in n), None)
         if best:
             ci = bootstrap_diff(y[heldout], scores[best][heldout], scores["visual_cosine"][heldout])
-            summary["go_no_go_prauc"] = dict(model=best, diff_vs_visual_ci95=ci, passes=bool(ci[0] > 0))
+            summary["go_no_go_prauc"] = dict(model=best, subset="calibration+test triples with images",
+                                             n=int(heldout.sum()), n_pos=int(y[heldout].sum()),
+                                             pr_auc={best: average_precision(y[heldout], scores[best][heldout]),
+                                                     "visual_cosine": average_precision(y[heldout], scores["visual_cosine"][heldout])},
+                                             diff_vs_visual_ci95=ci, passes=bool(ci[0] > 0))
     out = labels_dir() / "prauc_results.json"
     save_json(dict(results=results, summary=summary, n_triples=int(len(y)), n_pos=int(y.sum())), out)
 
-    cols = ["all", "split:calibration", "split:test", "reversibility:irreversible", "grade:G3", "grade:G4xG3"]
+    cols = ["all", "split:calibration", "split:test", "has_img:held_out", "reversibility:irreversible", "grade:G3"]
     print(f"{'distance':28s} " + " ".join(f"{c[:18]:>18s}" for c in cols))
     for name, r in results.items():
         print(f"{name:28s} " + " ".join(f"{r.get(c, {}).get('pr_auc', float('nan')):18.3f}" for c in cols))

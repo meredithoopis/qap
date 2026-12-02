@@ -284,26 +284,24 @@ the goal?", and checks it twice before Week 3:
 
 Every stage is one Slurm job of `qap/scripts/week2.sbatch` (16 CPUs, 96G; 1 GPU unless
 `--gres=none`). With one running job per user they run strictly one after another, in the order
-below. Each job's log is `<job-name>_<jobid>.out`. Times are estimates for 15 simulator
-processes / one H100 and are not measured yet; the first log lines show the real speed.
+below. Each job's log is `<job-name>_<jobid>.out`. Times are from our run (15 simulator
+processes, one GPU on worker-0) where measured.
 
-| # | Stage | Job | GPU | Needs | Estimate |
+| # | Stage | Job | GPU | Needs | Time |
 |---|---|---|---|---|---|
 | 0 | apply shortcut results | login node | – | Week 1 | seconds |
-| 1 | validate graded scenes | `STAGE=validate` | yes¹ | 0 | 10–15 min (28 min measured with the old 300 s limit) |
-| 2 | graded episodes + planner feasibility | `STAGE=graded` | yes¹ | 1 (checked) | 2.5–3.5 h |
-| 3 | feasibility triples (+ images) | `STAGE=labels` | yes | 1 | 1–2 h |
-| 4 | train QRL (main distance) | `STAGE=train,RUN=qrl_iqe` | yes | 2 | 1.5–3 h |
-| 5 | train TMD (rival for selection) | `STAGE=train,RUN=tmd_iqe` | yes | 2 | 1.5–3 h |
-| 6 | PR-AUC + select QRL vs TMD | `STAGE=prauc` | yes | 3, 4, 5 | 15–30 min |
-| 7 | *optional* MRN / HILP variants, then re-run 6 | `STAGE=train,RUN=qrl_mrn` / `hilp_l2` | yes | 2 | 1.5–3 h each |
-| 8 | policy extraction (AWR) | `STAGE=awr` | yes | 6 | 2–4 h |
-| 9 | oracle-goal reaching | `STAGE=goal` | yes¹ | 8 | 30–60 min |
+| 1 | validate graded scenes | `STAGE=validate` | yes¹ | 0 | 14 min |
+| 2 | graded episodes + planner feasibility | `STAGE=graded` | yes¹ | 1 (checked) | 2.5–3.5 h (est.) |
+| 3 | feasibility triples (+ images) | `STAGE=labels` | yes | 1 | 113 min |
+| 4 | train QRL (main distance) | `STAGE=train,RUN=qrl_iqe` | yes | 2 | 200k steps (time not recorded) |
+| 5 | train TMD (rival for selection) | `STAGE=train,RUN=tmd_iqe` | yes | 2 | ~25 h to 140k steps (0.64 s/step), stopped there |
+| 6 | PR-AUC + select QRL vs TMD | `STAGE=prauc` | yes | 3, 4, 5 | ~10 min |
+| 7 | *optional* MRN / HILP variants (not run) | `STAGE=train,RUN=qrl_mrn` / `hilp_l2` | yes | 2 | – |
+| 8 | policy extraction (AWR) | `STAGE=awr,DIST=tmd_iqe` | yes | 6 | 517 min |
+| 9 | oracle-goal reaching | `STAGE=goal` | yes¹ | 8 | – |
 
 ¹ These stages simulate on the CPU, but are submitted with a GPU so SAPIEN's renderer starts
 (`QAP_RENDER_BACKEND=` keeps the CPU-only switch off even if your shell has it set).
-
-Required path (0–6, 8, 9): roughly **11–17 h** of jobs; the optional variants add 3–6 h.
 
 Why this order: the graded scenes (1–2) are the yardstick for everything after them, and their
 episodes are added to training, so they come first. The labels (3) need only the scenes. Only
@@ -399,7 +397,17 @@ renderer and therefore a GPU. Output: `$QAP_DATA_ROOT/labels/triples/`.
 
 ```bash
 sbatch -J w2_qrl --export=ALL,STAGE=train,RUN=qrl_iqe qap/scripts/week2.sbatch
+# after QRL has finished:
 sbatch -J w2_tmd --export=ALL,STAGE=train,RUN=tmd_iqe qap/scripts/week2.sbatch
+# TMD had plateaued (nce_acc ~0.96) and was stopped just after step 140000; ckpt.pt is the
+# step-140k checkpoint (saved every 10k):
+scancel <tmd_jobid>
+```
+
+Progress and expected end, from the training log (every 200 steps):
+
+```bash
+tail -1 qap_runs/runs/qrl_iqe_k5/log.jsonl | python3 -c "import json,sys,datetime as d; r=json.loads(sys.stdin.read()); s=r['sec']/r['step']; left=(200000-r['step'])*s; print(f\"step {r['step']}/200000, {1000*s:.0f} ms/step, {left/3600:.1f} h left, ends ~{d.datetime.now()+d.timedelta(seconds=left):%a %H:%M}\")"
 ```
 
 - **Data:** robot data only: `episodes/mp` + `episodes/play` + `episodes/graded`, held-out
@@ -413,10 +421,10 @@ sbatch -J w2_tmd --export=ALL,STAGE=train,RUN=tmd_iqe qap/scripts/week2.sbatch
 - **Ensemble:** 5 members trained in lockstep on shared batches. Pessimistic price = mean + 1·std.
 - **Length:** 200k steps at batch 512. Training does not resume: a killed job starts over.
 - **Output:** `$QAP_DATA_ROOT/runs/<run>_k5/{ckpt.pt,log.jsonl,config.json}`.
-- **TMD caveat:** `objectives.TMD` is a state-only port of the TMD *loss structure*
-  (InfoNCE on future-state positives plus a temporal backup matching e^{−d(s,g)} to
-  γ·e^{−d(s',g)} under the Bregman divergence of exp). Check its constants against the
-  official code before reporting TMD numbers; all weights are flags.
+- **TMD:** `objectives.TMD` is a state-only port of `impls/agents/tmd.py` (tmd-release):
+  InfoNCE with logits −d/√dim, softmax over states per goal, and the LINEX backup
+  γ·e^{d−d'} − d (linear above t = 3, diagonal mix 0.5, ζ = 0.05). Its distances are in units
+  of −log γ ≈ 0.0202 per transition (QRL: 1); the checkpoint stores this as `step_cost`.
 
 ### 6. PR-AUC and the first go/no-go (GPU)
 
@@ -431,12 +439,15 @@ PR-AUC and ROC-AUC with bootstrap CIs by split, grade, source and reversibility,
 
 - **Selection:** QRL vs TMD on the calibration split → `summary.selection.chosen`.
 - **Go/no-go:** the 95% CI of PR-AUC(selected) − PR-AUC(visual cosine) must exclude 0 on the
-  calibration and test splits.
+  calibration and test triples that have both images (`planner_mid` triples have no start
+  image, so visual cosine is not comparable there).
+- **Our result:** TMD selected (calibration 0.85 vs QRL 0.75); go/no-go passed, TMD 0.94 vs
+  visual cosine 0.53 on 822 triples, difference CI [0.37, 0.45].
 - **If it fails**, train the distillation fallback and re-run this stage:
   `sbatch -J w2_distill --export=ALL,STAGE=train,RUN=distill_iqe qap/scripts/week2.sbatch`
   (trains on `episodes/mp` + `episodes/graded`).
 
-### 7. Optional: comparison variants (GPU)
+### 7. Optional: comparison variants (GPU, not run)
 
 ```bash
 sbatch -J w2_mrn  --export=ALL,STAGE=train,RUN=qrl_mrn qap/scripts/week2.sbatch
@@ -449,18 +460,19 @@ Re-run stage 6 afterwards to add them to `prauc_results.json`.
 ### 8. Policy extraction with AWR (GPU)
 
 ```bash
-sbatch -J w2_awr --export=ALL,STAGE=awr qap/scripts/week2.sbatch                 # QRL selected
-sbatch -J w2_awr --export=ALL,STAGE=awr,DIST=tmd_iqe qap/scripts/week2.sbatch    # if TMD was selected
+sbatch -J w2_awr --export=ALL,STAGE=awr,DIST=tmd_iqe qap/scripts/week2.sbatch    # TMD was selected in stage 6
+grep "units per transition" w2_awr_<jobid>.out                                    # must say 0.0202 for TMD
 ```
 
-A = d(s_t, g) − d(s_{t+k}, g) − 1 and weight = min(e^{βA}, 100). Hindsight goals are future
+A = (d(s_t, g) − d(s_{t+k}, g)) / step_cost − 1 and weight = min(e^{βA}, 100). Hindsight goals are future
 states of the same episode, plus 10% random goals. The policy predicts joint deltas and the
 gripper command for both arms. 200k steps at batch 1024 → `$QAP_DATA_ROOT/runs/awr_main/policy.pt`.
 
-### 9. Oracle-goal reaching, the second go/no-go (CPU)
+### 9. Oracle-goal reaching, the second go/no-go (GPU renderer)
 
 ```bash
-sbatch -J w2_goal --export=ALL,STAGE=goal,QAP_RENDER_BACKEND= qap/scripts/week2.sbatch
+# queued behind the running AWR job; starts when it succeeds
+sbatch -J w2_goal --dependency=afterok:<awr_jobid> --export=ALL,STAGE=goal,QAP_RENDER_BACKEND= qap/scripts/week2.sbatch
 ```
 
 For each task × {G0, G1, G3} × 10 seeds (from 9000), the planner first solves the seed once to
@@ -471,26 +483,11 @@ initial state with w as its subgoal, then g. Output:
 **Go/no-go:** `summary.go_no_go_majority`: `reach_w` above 0.5 (a majority of trials touch the
 oracle object). `reach_g` (task success) is reported as well.
 
+**Our result:** passed, `reach_w` 0.76 over 379 trials (G0 0.82, G1 0.86, G3 0.59), but
+`reach_g` only 0.04: the policy reaches the right object yet rarely completes the task, so
+Week 3 uses the planner as the executor.
+
 ---
-
-## Decisions and assumptions to review
-
-1. **Screening refinements** (R2 gap ≥ 10 and R3 intent) go beyond the plan's wording. Both are
-   flags, and their effect is listed in `frozen_tasks.json`.
-2. **Hand-written split:** see 1.2.
-3. **Held-out scenes:** L3 and G2–G4 of calibration and test tasks are excluded from all
-   training data (d_θ, play, AWR). The paper's d_θ uses "robot episodes of the 45-task corpus",
-   which would include those L3 episodes. Excluding them keeps the test honest about unseen
-   substitutes. Pass `--include-heldout` to follow the paper literally.
-4. **Events:** liquids and sauces are not simulated, so irreversible effects (poured, cut,
-   dispensed, cleaned, …) enter the state through a latched event token. It is derived from
-   evaluate() keys (`state/schema.py: EVENT_PATTERNS`) and from success at irreversible tasks
-   (`TASK_SUCCESS_EVENT`). Per-object flags such as `filled` are set only if you add
-   `qap/data/flag_map.json` (`{"Task": {"pred_key": {"object": "<actor name>", "flag": "filled"}}}`).
-5. **Distance units:** one unit is `--frame-skip` control steps (default 5).
-6. **G2 coverage** is partial (5 of 13 tasks). The rest of IG-Sub uses G0, G1, G3 and G4.
-7. **Feasibility labels** are planner certificates. A planner failure counts as infeasible, as
-   in SoRB. Failed runs never provide goal states.
 
 ## Output layout (`$QAP_DATA_ROOT`)
 
@@ -501,29 +498,3 @@ runs/<name>/{ckpt.pt|policy.pt,log.jsonl,config.json}
 graded/validation.json                labels/{planner_feasibility.json,triples/,prauc_results.json,goal_reaching_*.json}
 logs/*.log
 ```
-
-## Troubleshooting
-
-- **A stage fails with an attribute error inside ManiSkill:** run the smoke test and send the
-  traceback. The code targets the ManiSkill version vendored in this repo (CPU PhysX,
-  `pd_joint_pos`, gymnasium 0.29).
-- **A job hangs on one planner trial (seen on G4, where the L3 solver plans towards a hidden,
-  unreachable object):** every solver/play call runs under a wall-clock limit,
-  `QAP_TRIAL_TIMEOUT` seconds (default 300; the smoke test uses 120; `0` disables it). A
-  timeout counts as a planning failure (`timeouts` in graded_runner output), not an error.
-- **numpy-2-only wheels (`np.long`, `StringDType`, `cbuffer_sizes` import errors):** the
-  `[tool.uv] override-dependencies` in `pyproject.toml` cap scipy<1.16, zarr<3,
-  numcodecs<0.16 because the project pins numpy<2. Re-run `uv sync` after changing them.
-- **DP training crashes at `from torch.utils.tensorboard import SummaryWriter`** with
-  `compiled against NumPy C-API version 0x12` (from `ml_dtypes` / `tensorflow`): tensorboard
-  imports TensorFlow if it is installed, and the installed TF / ml_dtypes wheels need NumPy 2.
-  TensorFlow is only used by the OpenVLA baseline, so remove it from the venv:
-  `uv pip uninstall tensorflow tensorflow-cpu tensorflow-datasets`, and from then on sync with
-  `uv sync --no-install-package tensorflow --no-install-package tensorflow-cpu --no-install-package tensorflow-datasets`
-  (a plain `uv sync` puts it back).
-- **`no motion-planning solution registered`:** that (task, level) is missing from
-  `two_robot_run.MP_SOLUTIONS`. It is skipped and listed in the logs.
-- **Memory when loading many episodes:** use `--obj-dtype float16` and/or `--max-episodes N`
-  in `quasimetric.train` / `policy.awr`.
-- **Distances saturate at the softplus offset:** raise `--softplus-offset`, or raise
-  `--frame-skip`.

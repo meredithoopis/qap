@@ -3,11 +3,11 @@
 qrl      QRL (Wang et al. 2023), proposal eq. (3):
          max E_{s,g}[phi(d(s,g))]  s.t.  E_{(s,s')}[relu(d(s,s') - 1)^2] <= eps^2,
          phi(d) = -softplus(offset - d, beta), Lagrange multiplier by dual ascent.
-tmd      TMD-style (Myers et al. 2025), state-only port of the loss *structure*:
-         InfoNCE with logits -d(s_i, g_j) on future-state positives, plus a temporal
-         backup that matches exp(-d(s,g)) to gamma * exp(-d(s',g)) under the Bregman
-         divergence of exp (a LINEX-type loss). Verify constants against the official
-         code (tmd-website.github.io) before reporting; all weights are flags.
+tmd      TMD (Myers et al. 2025), state-only port of impls/agents/tmd.py (tmd-release):
+         InfoNCE with logits -d(s_i, g_j)/sqrt(dim) on future-state positives (softmax
+         over states per goal), plus the LINEX backup gamma*exp(d - d') - d (d' stop-grad,
+         linear above t=3, diag mixing 0.5), zeta=0.05. Distances come out in units of
+         -log(gamma) per transition (QRL: 1 per transition).
 hilp     HILP (Park et al. 2024): V(s,g) = -||phi(s) - phi(g)||, IQL expectile regression
          on r + gamma * V_target(s', g), EMA target network. Symmetric by construction.
 distill  Fallback (execution plan): supervised regression of planner path lengths into
@@ -40,7 +40,9 @@ class ObjConfig:
     lambda_init: float = 0.01
     # TMD
     gamma: float = 0.98
-    tmd_zeta: float = 1.0
+    tmd_zeta: float = 0.05      # official zeta (backup weight)
+    tmd_t: float = 3.0          # official t: LINEX becomes linear above d - d' > t
+    tmd_diag: float = 0.5       # official diag_backup
     nce_batch: int = 256
     # HILP
     expectile: float = 0.95
@@ -98,6 +100,9 @@ class QRL(Objective):
 class TMD(Objective):
     needs = ("future",)
 
+    # Matches impls/agents/tmd.py (vivekmyers/tmd-release, critic_loss), state-only: the official
+    # phi(s, a) becomes the embedding of s, so its action-invariance term d(psi(s), phi(s, a)) is
+    # identically 0 here (IQE gives d(x, x) = 0) and is dropped.
     def forward(self, batch):
         c = self.cfg
         fb = batch["future"]
@@ -105,19 +110,21 @@ class TMD(Objective):
         cut = lambda st: {k: v[:n] for k, v in st.items()}
         zs = self.model.embed(cut(fb["s"]))
         zg = self.model.embed(cut(fb["g"]))
-        D = self.model.dist_z(zs[:, None], zg[None])                      # [n, n]
-        logits = -D
+        D = self.model.dist_z(zs[:, None], zg[None])                      # D[i, j] = d(s_i, g_j)
+        logits = -D / math.sqrt(zs.shape[-1])
         labels = torch.arange(n, device=D.device)
-        l_nce = F.cross_entropy(logits, labels)
+        l_nce = F.cross_entropy(logits.T, labels)      # official: per goal, softmax over the batch states
         with torch.no_grad():
             zs2 = self.model.embed(cut(fb["s_next"]))
-            y = math.log(c.gamma) - self.model.dist_z(zs2[:, None], zg[None])   # log(gamma * e^{-d(s',g)})
-            # goal reached exactly: d(s_next, g) = 0 already handled by IQE (d(x,x)=0)
-        x = logits
-        diff = (x - y).clamp(max=20.0)
-        l_t = (torch.exp(y) * (torch.exp(diff) - 1.0 - diff)).mean()     # Bregman divergence of exp
+            D_next = self.model.dist_z(zs2[:, None], zg[None])            # d(s'_i, g_j), stop-gradient
+        # LINEX backup: gamma * exp(d - d') - d, minimised at d = d' - log(gamma); linear above t
+        delta = D - D_next
+        over = delta > c.tmd_t
+        div = torch.where(over, delta, c.gamma * torch.exp(torch.where(over, torch.full_like(delta, c.tmd_t), delta)) - D)
+        div = div * (1 - c.tmd_diag) + div.diag()[:, None] * c.tmd_diag  # official diag_backup mixing
+        l_t = div.mean()
         loss = l_nce + c.tmd_zeta * l_t
-        acc = (logits.argmax(1) == labels).float().mean()
+        acc = (logits.argmax(0) == labels).float().mean()
         return dict(loss=loss, nce=l_nce.detach(), backup=l_t.detach(), nce_acc=acc.detach(),
                     d_pos=D.diag().mean().detach(), d_neg=D.mean().detach())
 

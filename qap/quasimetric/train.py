@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import time
 from dataclasses import asdict
@@ -84,7 +85,9 @@ def main() -> None:
     ap.add_argument("--eps", type=float, default=0.25)
     ap.add_argument("--softplus-offset", type=float, default=200.0)
     ap.add_argument("--softplus-beta", type=float, default=0.01)
-    ap.add_argument("--tmd-zeta", type=float, default=1.0)
+    ap.add_argument("--tmd-zeta", type=float, default=0.05)
+    ap.add_argument("--tmd-t", type=float, default=3.0)
+    ap.add_argument("--tmd-diag", type=float, default=0.5)
     ap.add_argument("--nce-batch", type=int, default=256)
     ap.add_argument("--expectile", type=float, default=0.95)
     ap.add_argument("--d-far", type=float, default=300.0)
@@ -110,7 +113,7 @@ def main() -> None:
                         n_heads=args.heads, out_dim=args.components * args.dim_per_component)
     mcfg = ModelConfig(head=args.head, dim_per_component=args.dim_per_component, encoder=enc)
     ocfg = ObjConfig(eps=args.eps, softplus_offset=args.softplus_offset, softplus_beta=args.softplus_beta,
-                     gamma=args.gamma, tmd_zeta=args.tmd_zeta, nce_batch=args.nce_batch,
+                     gamma=args.gamma, tmd_zeta=args.tmd_zeta, tmd_t=args.tmd_t, tmd_diag=args.tmd_diag, nce_batch=args.nce_batch,
                      expectile=args.expectile, d_far=args.d_far)
     ens = Ensemble(mcfg, args.ensemble).to(device)
     objs = [make_objective(args.objective, m, ocfg).to(device) for m in ens.members]
@@ -126,6 +129,8 @@ def main() -> None:
     json.dump(cfg_dump, open(out / "config.json", "w"), indent=2)
     log = open(out / "log.jsonl", "a")
     needs = objs[0].needs
+    # distance added by one transition (s -> s'): QRL/distill are trained to 1, TMD to -log(gamma)
+    step_cost = -math.log(args.gamma) if args.objective == "tmd" else 1.0
     t0 = time.time()
     for step in range(1, args.steps + 1):
         batch = make_batch(store, needs, args.batch, args.gamma, device)   # shared across members
@@ -146,7 +151,7 @@ def main() -> None:
             log.flush()
             print(json.dumps(mean), flush=True)
         if step % args.save_every == 0 or step == args.steps:
-            save_checkpoint(out / "ckpt.pt", ens, extra=dict(objective=args.objective, frame_skip=args.frame_skip,
+            save_checkpoint(out / "ckpt.pt", ens, extra=dict(objective=args.objective, frame_skip=args.frame_skip, step_cost=step_cost,
                                                              step=step, run=run))
     print(f"done -> {out/'ckpt.pt'}")
 

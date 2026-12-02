@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -119,6 +120,10 @@ def main() -> None:
 
     dist = load_checkpoint(args.dist_ckpt, device)
     k = int(getattr(dist, "extra", {}).get("frame_skip", 5))
+    # distance units per transition (1 for QRL, -log(gamma) for TMD); older checkpoints have no key
+    ex = getattr(dist, "extra", {})
+    unit = float(ex.get("step_cost", 1.0 if ex.get("objective") != "tmd" else -math.log(0.98)))
+    print(f"distance {args.dist_ckpt} ({ex.get('objective')}), {unit:.4g} units per transition")
     dirs = [Path(d) for d in args.data] if args.data else [episodes_dir("mp"), episodes_dir("play")]
     held = set() if args.include_heldout else heldout_tasks()
     store = EpisodeStore(dirs, StoreConfig(frame_skip=k, max_episodes=args.max_episodes),
@@ -136,7 +141,7 @@ def main() -> None:
         with torch.no_grad():
             d_now = dist.distances(b["s"], b["g"]).mean(0)
             d_next = dist.distances(b["s_next"], b["g"]).mean(0)
-            adv = d_now - d_next - 1.0
+            adv = (d_now - d_next) / unit - 1.0
             w = torch.exp(args.beta * adv).clamp(max=args.w_max)
         target = action_to_delta(b["action"], b["s"]["robot"])
         pred = pol(b["s"], b["g"])
