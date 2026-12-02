@@ -1,6 +1,6 @@
-# QAP — Week 1 & Week 2 run guide
+# QAP — Weeks 1–3 run guide
 
-This folder adds the Week 1 and Week 2 work from the execution plan, built on top of the
+This folder adds the Week 1–3 work from the execution plan, built on top of the
 Imitator Game (IG) repo. It does not change any IG file. Everything below is meant to run on
 the Linux GPU server, from the repository root.
 
@@ -14,10 +14,16 @@ qap/
   scenes/       IG-Sub graded scenes G0-G4: specs, builder, validate / episodes / planner feasibility
   feasibility/  (state, affordance, goal) triple labelling with the planner, PR-AUC (SoRB protocol)
   policy/       AWR goal-conditioned policy from -d_theta, oracle-goal reaching evaluation
-  scripts/      Slurm jobs: shortcut.sbatch, collect.sbatch (Week 1), week2.sbatch (Week 2);
+  sap/          SAP solver (layered search, soft labels, margins), test-time graph, conformal tau,
+                ORCA and Drop-DTW baselines, 2D grid worlds and the Proposition 6 figure
+  intent/       goal head g_phi (invariance + VICReg + predicates), segmentation vs IG phases
+  multistep/    IG-Sub multi-step: step bank, graph costs, composed instances, timing
+                perturbations, human clips, DINOv2 / VLM chooser, evaluation
+  scripts/      Slurm jobs: shortcut.sbatch, collect.sbatch (Week 1), week2.sbatch (Week 2),
+                week3.sbatch (Week 3);
                 smoke_test.sh, check_dataset.py; week1.sh / week2.sh (non-Slurm launchers, unused here)
   data/         frozen deliverables (hypotheses.md now; inventory, frozen task list, splits after Week 1)
-  tests/        CPU property tests for the heads
+  tests/        CPU tests: distance heads, SAP on 2D grids
 ```
 
 Large outputs go under `$QAP_DATA_ROOT` (default `./qap_runs`, already in `.gitignore`).
@@ -489,6 +495,278 @@ Week 3 uses the planner as the executor.
 
 ---
 
+## Week 3
+
+Week 3 turns the distance into labels. SAP decides for every demonstrated step whether the
+robot copies it (C), substitutes another object (S) or abstains (A). Week 3 then runs the first
+end-to-end pipeline: oracle intent + SAP + the planner as executor. It also trains the goal head
+g_φ that Week 4 needs to read intent from human video.
+
+- **Go/no-go:** label macro-F1 on the multi-step validation split clearly above Drop-DTW
+  (percentile drops) and the VLM chooser. "Clearly" means the 95% CI of the paired difference
+  excludes 0, for both `sap` and `sap_xgoal` (stage 6 explains why). If it fails, read the
+  margin table (Theorem 4) before changing anything.
+
+Every stage is one Slurm job of `qap/scripts/week3.sbatch` (16 CPUs, 96G, 1 GPU). They run one
+after another in the order below; the goal head (7) does not depend on the others and can go
+anywhere in the queue. Times are estimates until we have run them.
+
+| # | Stage | Job | GPU | Needs | Time (est.) |
+|---|---|---|---|---|---|
+| 0 | download Qwen2.5-VL-7B | login node | – | – | ~10 min |
+| 1 | SAP unit tests + Prop. 6 figure | `STAGE=tests` | no¹ | – | < 5 min |
+| 2 | step bank (attempt + play + image per scene) | `STAGE=stepbank` | yes² | Week 2 stage 1 | 2–3 h |
+| 3 | test-time graphs and reach costs | `STAGE=costs` | yes | 2, Week 2 stage 5 | 1–2 h |
+| 4 | compose multi-step instances | `STAGE=compose` | no¹ | 2 | < 1 min |
+| 5 | DINOv2 features + VLM chooser | `STAGE=visual` | yes | 0, 4 | 2–4 h |
+| 6 | evaluation + go/no-go | `STAGE=eval` | no¹ | 3, 4 (5 for the baselines) | 10–30 min |
+| 7 | goal head g_φ + segmentation | `STAGE=goalhead` | yes | Week 1 corpus | ~1 h |
+
+¹ CPU work. The script still asks for a GPU because of the shared `#SBATCH` header; add
+`--gres=none` to `sbatch` if a GPU is hard to get.
+² The planner runs on the CPU (15 processes); the GPU is for the renderer, which takes the
+reset-state images.
+
+Chain 2 → 3 → 4 → 5 → 6 with `--dependency=afterok:<previous jobid>` if you want, but read the
+step-bank summary (end of stage 2's log) before stage 3.
+
+### 0. Download the VLM (login node)
+
+```bash
+source .venv/bin/activate
+python -c "import transformers; print(transformers.__version__)"     # needs >= 4.49 for Qwen2.5-VL
+pip install -U "transformers>=4.49" accelerate                        # only if older
+huggingface-cli download Qwen/Qwen2.5-VL-7B-Instruct                   # ~16 GB into ~/.cache/huggingface
+```
+
+Compute nodes may have no internet. The job reads the model from the Hugging Face cache. If
+your cache is not in `~/.cache/huggingface`, export `HF_HOME` before `sbatch`. DINOv2 comes from
+the `torch.hub` cache that Week 2 stage 6 already filled.
+
+### 1. SAP unit tests and the Proposition 6 figure
+
+```bash
+sbatch -J w3_tests --export=ALL,STAGE=tests qap/scripts/week3.sbatch
+```
+
+`qap/tests/test_sap.py` checks SAP on 2D grid worlds. Distances there are exact (BFS), and
+one-way doors make them asymmetric.
+
+- The layered DP, Dijkstra on the product graph and brute-force enumeration give the same cost
+  on 40 random problems with walls, one-way doors, consumables and scene cuts.
+- λ moves a step from S to C, and a low τ moves it to A.
+- A capacity-1 affordance shared by two steps is realised once.
+- The soft forward–backward posteriors equal exhaustive path enumeration, and become the hard
+  labels as ε → 0.
+- Theorem 4 margins on a hand-checked example, and the conformal quantile level.
+- Drop-DTW drops an unmatched frame.
+- ORCA's coverage collapses after a missing step, while SAP labels the same scene C, A, C.
+
+The figure goes to `$QAP_DATA_ROOT/week3/figures/prop6_orca_collapse.{png,pdf,json}`. All tests
+must pass (`N passed` in the log). If pytest is missing: `pip install pytest`.
+
+### 2. Step bank (GPU renderer)
+
+```bash
+sbatch -J w3_bank --export=ALL,STAGE=stepbank qap/scripts/week3.sbatch
+```
+
+One robot scene per (task, grade, seed), recorded once and reused by every method:
+
+- **Scope:** the 8 calibration and test tasks, every grade G0–G4 that `graded_specs.py` defines
+  (these tasks have no G2), seeds 7000–7023.
+- **Attempt:** the scene's IG planner, run once from the reset state, outcome-blind. Its success
+  is the ground-truth certificate (C for G0/G1, S for G2/G3, otherwise A). It is also the
+  executor's outcome.
+- **Play:** 2 scripted play episodes of ≤ 600 steps from the same reset state. This is the
+  exploration budget of the test-time graph.
+- **Image:** the zed2i image of the reset state, for DINOv2 and the VLM.
+- **Output:** `$QAP_DATA_ROOT/week3/stepbank/<task>/<grade>/s<seed>.{npz,json}`. The npz holds
+  play states every 5 frames, the reset state, the contact-onset (entry) states and the success
+  states. The attempt's other frames are not kept as graph nodes, because they would hand the
+  graph the planner's own path.
+
+Resumable: scenes already on disk are skipped. The last log line sums scenes, planner successes
+and errors. G4 should have 0 successes; G0, G1 and G3 should look like Week 2's `validate`.
+
+### 3. Test-time graphs and reach costs (GPU)
+
+```bash
+sbatch -J w3_costs --export=ALL,STAGE=costs qap/scripts/week3.sbatch    # DIST=tmd_iqe, the Week 2 choice
+grep "units per transition" w3_costs_<jobid>.out                         # must say 0.0202 for TMD
+```
+
+For every scene, the graph has these nodes:
+
+- **Start:** the reset state s0.
+- **Entry states W:** attempt and play states at the first contact with the affordance object.
+  The object index is the most common one over the grade's successful attempts. For G4, W is
+  imported from the G3 scene of the same seed, because the substitute is parked out of reach.
+- **Goal set G (oracle intent):** success states of the same task and seed at every grade.
+- **Play states:** sampled until there are at most 1,200 nodes.
+
+Edges and outputs:
+
+- **Edges:** pessimistic d_θ (mean + 1 std over the 5 members, in transitions). Each node keeps
+  its 10 nearest out- and in-neighbours, and only edges shorter than D_max survive. D_max is the
+  25% quantile of the scene's distances (`--dmax auto`).
+- **Distances among [s0, W, G]:** graph shortest paths (`knn`) or d_θ itself (`direct`), each with
+  the pessimistic and the mean-only price.
+- **Output:** `$QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz`.
+
+Resumable; `--overwrite` recomputes.
+
+### 4. Compose multi-step instances (CPU)
+
+```bash
+sbatch -J w3_compose --export=ALL,STAGE=compose qap/scripts/week3.sbatch
+```
+
+Each instance chains 3–4 steps. Each step is a human clip of one task, executed in that task's
+robot scene, with a scene cut between steps.
+
+- **Substitutions:** 0, 1 or 2 substituted steps (balanced), at random positions. Substituted
+  steps take G2/G3/G4; the others take G0/G1.
+- **Consumables:** at least a third of the instances repeat a consumable task (TransFood,
+  PourKetchupFries, PlacePillBox). Both occurrences share one affordance with capacity 1.
+- **Timing:** half of the instances perturb each clip's timing with factors 0.5, 1 or 2 on three
+  random segments.
+- **Splits:**
+
+  | File | Tasks | Seeds | Used for |
+  |---|---|---|---|
+  | `instances_calib.json` | calibration tasks | 7000–7011 | τ; tuning the baselines |
+  | `instances_val.json` | calibration tasks | 7012–7023 | go/no-go |
+  | `instances_test.json` | test tasks | all | reported |
+
+The log prints label, grade, n_sub, consumable and timing counts per split. Expect fewer S than
+C, because these tasks have no G2.
+
+### 5. DINOv2 features and the VLM chooser (GPU)
+
+```bash
+sbatch -J w3_visual --export=ALL,STAGE=visual qap/scripts/week3.sbatch
+```
+
+- **DINOv2:** CLS features of the human frames and of every robot reset image. Human frames
+  are sampled at 1 per perturbed second, so slowed segments give more frames. Output:
+  `week3/visual/dino_<split>.npz`.
+- **VLM chooser (Qwen2.5-VL-7B-Instruct):** one query per instance. For each step it sees 4 key
+  frames of the human clip, the robot scene image, the objects within reach (parked objects
+  excluded), the human's goal sentence and the object the human used. It answers
+  copy / substitute / abstain per step, and is told when two steps need the same single-use
+  item. Output: `week3/visual/vlm_<split>.json` (answers and raw text). Resumable.
+- Human clips come from `$QAP_HUMAN_ROOT` (default `demos/imitator_human_v1`).
+
+### 6. Evaluation and the go/no-go (CPU)
+
+```bash
+sbatch -J w3_eval --export=ALL,STAGE=eval qap/scripts/week3.sbatch
+```
+
+τ is the conformal quantile (α = 0.1) of the reach costs of feasible calibration scenes
+(Proposition 8). Drop-DTW's drop percentile and `sap_tau_tuned`'s threshold are tuned for
+macro-F1 on `calib`. All methods get oracle intent.
+
+| Method | What it is |
+|---|---|
+| `sap` | QAP: kNN graph, pessimistic d_θ, conformal τ, capacities |
+| `sap_direct` / `sap_mean` / `sap_nocap` | no graph / no std term / no capacity bookkeeping |
+| `sap_xgoal` | goal nodes only from the other grades of the layout (leak check, see below) |
+| `sap_tau_tuned` | τ tuned for accuracy instead of conformal |
+| `orca` | ordered coverage, no drops: every step realised |
+| `dropdtw` | Drop-DTW, human frames vs robot images, DINOv2 cosine, percentile drops |
+| `vlm_scene` | the Qwen2.5-VL chooser's realise / abstain answers; a realised step takes the scene's category |
+| `vlm` | the chooser's own copy / substitute / abstain (diagnostic) |
+
+Each scene offers one affordance for its step, so every method except raw `vlm` gets C vs S
+from the scene and can only be wrong on realise vs drop. Raw `vlm` can also pick the wrong one
+of C / S, so comparing SAP with it would partly measure the setup. The go/no-go therefore uses
+`vlm_scene`, and every method is also scored on the binary realise-vs-abstain decision
+(`realise_f1`, the `realF1` column).
+
+Output: `$QAP_DATA_ROOT/week3/eval/results_{val,test}.json` and `summary.json`. The log prints
+one table per split (macro-F1 with 95% CI, realise-vs-abstain F1, accuracy, then the executor
+columns), followed by one go/no-go line per comparison.
+
+- **Go/no-go:** `go_no_go.go` on `val` is true when the 95% CI of macro-F1(m) − macro-F1(b) is
+  above 0 for all four pairs: m ∈ {`sap`, `sap_xgoal`}, b ∈ {`dropdtw`, `vlm_scene`}.
+  - Requiring `sap_xgoal` means a go cannot come only from goal nodes left by the scene's own
+    planner attempt (the leak described at the end of this section).
+  - The realise-vs-abstain difference is printed in brackets on each line, for information.
+  - `sap_vs_vlm_raw` is printed as a diagnostic and does not count.
+  - A missing baseline (no `visual` output) makes the result `GO = False` and is listed as missing.
+- **Reading `sap` vs `sap_xgoal`:** close means the result holds. If `sap_xgoal` is much worse,
+  SAP's score comes mostly from the leak. If only `sap_xgoal` fails, look at
+  `breakdown.grade.G3` first: without its own goal nodes, G3 has no goal state that contains
+  the substitute.
+- **If it fails:** read `margin_bins`. Theorem 4 says errors should sit in the lowest-margin
+  bins. If they do, the distance or τ is the problem (compare `sap_direct`, `sap_mean`,
+  `sap_tau_tuned`). If errors are spread over large margins, the costs themselves are wrong for
+  those grades (see `breakdown.grade`).
+- **Executor:** each realised step is executed by the scene's planner (the recorded attempt), and
+  a consumed item cannot be used twice. `intents_achieved` is the share of feasible steps
+  achieved; `wasted_attempts` is the share of realised steps whose planner failed.
+  `false_abstention` is the share of feasible steps dropped, and should be ≤ α = 0.1.
+  `faithfulness` is the share of C steps done with the demonstrated object.
+- **Also reported:** `risk_coverage` of the soft posteriors (ε = 2 transitions), `lambda_sweep`
+  (λ ∈ {0, 1, 2, 5, 10}), and `orca_coverage`, which shows Proposition 6 on real costs:
+  coverage after an infeasible step against instances without one.
+
+### 7. Goal head g_φ and segmentation (GPU)
+
+```bash
+sbatch -J w3_goal --export=ALL,STAGE=goalhead qap/scripts/week3.sbatch            # CONTEXTS=3 (L0-L2)
+sbatch -J w3_goal1 --export=ALL,STAGE=goalhead,CONTEXTS=1 qap/scripts/week3.sbatch   # ablation, optional
+```
+
+**Model**
+
+- **Input ψ(x):** object tokens only, with what a human video could also show. Robot tokens and
+  the grasp/contact flags are removed, positions are taken relative to the object centroid, and
+  events are not an input.
+- **Loss:** invariance between end states of the same task in two IG levels (contexts), plus
+  VICReg variance–covariance, plus a predicate loss that predicts the scene events of end,
+  start and mid states from the code.
+- **Training data:** successful `episodes/mp` at L0–L2, excluding calibration and test tasks.
+- **Output:** `runs/goal_head_c<n>/ckpt.pt`.
+
+**Goal-set check:** on calibration and test tasks, the prototype is the mean L0 end-state code.
+
+- **Positives:** L1/L2 end states.
+- **Negatives:** start and mid states, and other tasks' end states.
+- **Threshold:** ε is the 95% quantile from training tasks.
+- **Output:** `week3/goalhead/goal_head_c<n>.json` with TPR, FPR and AUROC.
+
+**Segmentation:**
+
+- **Boundaries:** at contact onsets and at peaks of the code change.
+- **Check:** against the IG sub-goal phases in `gt_desc/sim.json` ("(a) … (f)", phases where an
+  arm stays still are not counted). It reports segment count error, the onset-only count error
+  for comparison, and how often the success onset falls on a boundary.
+- **Output:** `week3/goalhead/segmentation_goal_head_c<n>.json`.
+
+### What Week 3 does and does not show
+
+- **Scene cuts:** each step's scene has one affordance for the step, so C vs S is fixed by the
+  scene. Within a step, SAP's decision is realise or drop: a threshold on the reach cost, plus
+  capacity across steps. The comparison with the VLM accounts for this (`vlm_scene`,
+  `realise_f1`), but SAP's choice between several objects in one scene is not tested yet: that
+  needs multi-object scenes (Week 4).
+- **Goal nodes:** they come from planner attempts (oracle intent). A scene whose own attempt
+  failed has no goal node of its own, so part of SAP's correct A labels may come from the
+  planner rather than from d_θ. `sap_xgoal` removes the scene's own grade from the goal set,
+  and the go/no-go requires it to pass as well. The clean fix is goal states from a second
+  planner run on another seed, which needs a new step bank.
+- **Executor:** outcomes are the recorded planner attempts, not new runs.
+- **No human video for SAP yet:** the goal head and segmentation are checked on robot states,
+  and SAP uses oracle intent, so the timing perturbation affects only Drop-DTW and the VLM.
+  Reading intent from human video is Week 4.
+- **Validation tasks:** `val` uses the calibration tasks with disjoint seeds, because the splits
+  have no separate validation tasks.
+
+---
+
 ## Output layout (`$QAP_DATA_ROOT`)
 
 ```
@@ -496,5 +774,8 @@ inventory/runtime_inventory.json      shortcut/{configs,eval,summary.json,run_sh
 episodes/{mp,play,graded}/<task>/<level|grade>/*.npz|.json
 runs/<name>/{ckpt.pt|policy.pt,log.jsonl,config.json}
 graded/validation.json                labels/{planner_feasibility.json,triples/,prauc_results.json,goal_reaching_*.json}
+week3/stepbank/<task>/<grade>/s<seed>.{npz,json}   week3/costs/<task>/<grade>/s<seed>.npz, costs/config.json
+week3/instances_{calib,val,test}.json   week3/visual/{dino_<split>.npz,vlm_<split>.json}
+week3/eval/{results_val.json,results_test.json,summary.json}   week3/goalhead/*.json   week3/figures/prop6_*
 logs/*.log
 ```
