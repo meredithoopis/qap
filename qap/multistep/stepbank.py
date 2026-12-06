@@ -11,7 +11,7 @@ For every calibration and test task, every grade G0-G4 that IG-Sub defines and e
 Saved per scene ($QAP_DATA_ROOT/week3/stepbank/<task>/<grade>/s<seed>.npz + .json):
   play_*      play states every `stride` frames (robot, obj, events, success), padded to 16 objects
   s0_*        the reset state
-  entry_*     attempt states at gripper-contact onsets, with the object index touched
+  entry_*     attempt states at gripper-contact onsets; entry_objidx = the object index touched
   goal_*      attempt states with success = 1 (final state + up to 4 earlier success frames)
   play_onset_*  play states at contact onsets (more entry candidates)
   cat         object categories (vocabulary ids), img_s0 (optional)
@@ -74,6 +74,17 @@ def _cat(parts: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
 
 
+def is_current(p: Path) -> bool:
+    """Scene saved in the current format (files from before the entry_objidx fix are redone)."""
+    if not p.exists() or not p.with_suffix(".json").exists():
+        return False
+    try:
+        with np.load(p) as z:
+            return "entry_objidx" in z.files and z["entry_obj"].ndim == 3
+    except Exception:
+        return False
+
+
 def record_scene(task: str, grade: str, seeds: List[int], n_play: int, stride: int, images: bool,
                  play_steps: int) -> Dict:
     from qap.collect.play import play_episode
@@ -92,7 +103,7 @@ def record_scene(task: str, grade: str, seeds: List[int], n_play: int, stride: i
     t0 = time.time()
     for seed in seeds:
         out = scene_path(task, grade, seed)
-        if out.exists():
+        if is_current(out):
             res["scenes"] += 1
             continue
         try:
@@ -158,7 +169,7 @@ def record_scene(task: str, grade: str, seeds: List[int], n_play: int, stride: i
             npz.update({f"s0_{k}": v for k, v in s0.items()})
             npz.update({f"entry_{k}": v for k, v in entry.items()})
             npz.update({f"goal_{k}": v for k, v in goal.items()})
-            npz["entry_obj"] = entry_obj
+            npz["entry_objidx"] = entry_obj      # object index per entry (entry_obj is the object STATES)
             npz["entry_t"] = entry_t
             npz["play_onset_idx"] = np.asarray(p_on, np.int64)
             npz["play_onset_obj"] = np.asarray(p_on_obj, np.int64)

@@ -34,7 +34,9 @@ def _dataset(hid: str):
     sys.path.insert(0, str(REPO_ROOT))
     from examples.baselines.lerobot_dataset.lerobot_dataset import LeRobotDataset
 
-    return LeRobotDataset(repo_id=hid, root=human_root() / hid, video_backend="pyav")
+    # times are snapped to the frame grid in frames(); the looser tolerance only absorbs float
+    # error from adding the episode's offset in the shared mp4
+    return LeRobotDataset(repo_id=hid, root=human_root() / hid, video_backend="pyav", tolerance_s=1e-3)
 
 
 def camera_key(ds) -> str:
@@ -59,6 +61,11 @@ def frames(hid: str, ep_seed: int, timing: Dict, n: Optional[int] = None, rate: 
     """[k, H, W, 3] uint8 frames sampled uniformly in the perturbed timeline."""
     ds, ep, T = clip(hid, ep_seed)
     ts = original_times(T, timing, n=n, rate=rate)
+    # LeRobot only returns frames within tolerance_s (1e-4 s) of a stored frame: snap each
+    # perturbed time to the nearest frame of the clip (frames sit at k / fps from the clip start).
+    n_frames = max(1, int(round(T * ds.fps)))
+    k = np.clip(np.rint(np.asarray(ts, dtype=np.float64) * ds.fps), 0, n_frames - 1).astype(np.int64)
+    ts = [float(i) / ds.fps for i in k]
     key = camera_key(ds)
     x = ds._query_videos({key: ts}, ep)[key]                 # [k, C, H, W] float in [0, 1]
     x = x.numpy() if hasattr(x, "numpy") else np.asarray(x)

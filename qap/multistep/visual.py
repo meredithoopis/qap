@@ -22,7 +22,7 @@ import re
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -132,7 +132,8 @@ def build_query(x: Dict, n_key: int):
             for fr in human.frames(h["hid"], h["ep_seed"], h["timing"], n=n_key):
                 images.append(Image.fromarray(fr))
                 content.append({"type": "image"})
-        except Exception:
+        except Exception as e:
+            print(f"  VLM human frames failed for {x['id']} step {j} ({h['hid']}): {type(e).__name__}: {str(e)[:120]}")
             content.append({"type": "text", "text": "(human frames unavailable)"})
         img = scene_image(st["task"], st["grade"], st["seed"])
         objs = ", ".join(workspace_objects(st["task"], st["grade"], st["seed"])) or "(unknown)"
@@ -149,22 +150,62 @@ def build_query(x: Dict, n_key: int):
     return [{"role": "user", "content": content}], images
 
 
+DECISION = {"copy": "C", "substitute": "S", "abstain": "A"}
+
+
+def _json_entries(text: str) -> Optional[List]:
+    """Step entries from the answer's JSON: an object {"steps": [...]} or a bare list [...],
+    with or without a ```json fence. None if no JSON could be decoded."""
+    t = re.sub(r"```(?:json)?", "", text, flags=re.I).strip()
+    cands = [t]
+    for o, c in (("[", "]"), ("{", "}")):
+        i, k = t.find(o), t.rfind(c)
+        if 0 <= i < k:
+            cands.append(t[i:k + 1])
+    for s in cands:
+        try:
+            d = json.loads(s)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            d = d.get("steps", d.get("decisions", [d] if "decision" in d else []))
+        if isinstance(d, list):
+            return [e for e in d if isinstance(e, dict)]
+    return None
+
+
+def parse_decisions_info(text: str, M: int) -> Tuple[List[str], str, int]:
+    """(labels, how the answer was read, number of steps the answer covered).
+    Steps are placed by their "step" number; a step the answer leaves out is an abstention."""
+    out, seen = ["A"] * M, set()
+
+    def put(j: int, dec: str) -> None:
+        if 0 <= j < M and j not in seen:
+            out[j] = DECISION.get(dec.strip().lower(), "A")
+            seen.add(j)
+
+    ents = _json_entries(text)
+    if ents is not None:
+        for k, e in enumerate(ents):
+            try:
+                j = int(e.get("step", k + 1)) - 1
+            except (TypeError, ValueError):
+                j = k
+            put(j, str(e.get("decision", "")))
+        return out, "json", len(seen)
+    # truncated / malformed JSON: read "step": n ... "decision": "x" pairs
+    pairs = re.findall(r'"step"\s*:\s*(\d+)[^{}]*?"decision"\s*:\s*"(\w+)"', text, re.I)
+    if pairs:
+        for n, dec in pairs:
+            put(int(n) - 1, dec)
+        return out, "pairs", len(seen)
+    for j, w in enumerate(re.findall(r"\b(copy|substitute|abstain)\b", text.lower())[:M]):
+        put(j, w)
+    return out, "words", len(seen)
+
+
 def parse_decisions(text: str, M: int) -> List[str]:
-    lab = {"copy": "C", "substitute": "S", "abstain": "A"}
-    out = ["A"] * M
-    m = re.search(r"\{.*\}", text, re.S)
-    try:
-        d = json.loads(m.group(0)) if m else {}
-        for k, e in enumerate(d.get("steps", [])):
-            j = int(e.get("step", k + 1)) - 1
-            if 0 <= j < M:
-                out[j] = lab.get(str(e.get("decision", "")).strip().lower(), "A")
-        return out
-    except Exception:
-        found = re.findall(r"(copy|substitute|abstain)", text.lower())
-        for j, w in enumerate(found[:M]):
-            out[j] = lab[w]
-        return out
+    return parse_decisions_info(text, M)[0]
 
 
 def run_vlm(splits: List[str], n_key: int, max_pixels: int, device: str) -> None:

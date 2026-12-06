@@ -6,6 +6,7 @@ Methods (all use oracle intent: the goal set G_j of every step is given, see cos
   sap_mean       ensemble mean instead of mean + 1 std
   sap_nocap      no capacity bookkeeping
   sap_xgoal      goal nodes from the other grades of the same layout only (leak check)
+  sap_direct_xgoal  sap_direct with the same leak check
   sap_tau_tuned  tau = a percentile of calibration reach costs tuned for macro-F1, not conformal
   orca           ordered coverage, no drop moves: every step is realised
   dropdtw        Drop-DTW (Dvornik et al., 2021): human frames vs robot scene images, DINOv2
@@ -24,9 +25,14 @@ used (resolve_capacity).
 
 Reported per split (val = go/no-go, test):
   accuracy, macro-F1 (bootstrap 95% CI over instances), per-class F1, realise-vs-abstain F1
-  go / no-go: paired bootstrap 95% CI of macro-F1(m) - macro-F1(b) above 0 for both
-              m in {sap, sap_xgoal} and b in {dropdtw, vlm_scene}. sap_xgoal has no goal node
-              from the scene's own planner attempt, so a go cannot come from that leak alone.
+  go / no-go: paired bootstrap 95% CI of macro-F1(m) - macro-F1(b) above 0 for both m of the
+              primary family and b in {dropdtw, vlm_scene}. Families: graph = {sap, sap_xgoal},
+              direct = {sap_direct, sap_direct_xgoal}; the primary family is the one whose main
+              variant has the higher macro-F1 on VAL (ties: graph, the pre-registered one), and
+              the same family is then used on test. The xgoal member has no goal node from the
+              scene's own planner attempt, so a go cannot come from that leak alone.
+  The graph version is pre-registered; choosing direct is a post-hoc choice made on val only
+  and is reported as such (summary.json: primary, primary_chosen_on).
   false-abstention rate on feasible steps vs alpha (Proposition 8)
   error rate by margin bin (Theorem 4) and risk-coverage of the soft posteriors
   executor (planner outcomes): fraction of feasible intents achieved, wasted attempts,
@@ -34,15 +40,17 @@ Reported per split (val = go/no-go, test):
   breakdowns by grade, position, number of substituted steps, consumable, timing
   lambda sweep for sap
 
-    python -m qap.multistep.evaluate [--alpha 0.1 --lam 0 --eps 2]
-Output: $QAP_DATA_ROOT/week3/eval/results_<split>.json and summary.json
+    python -m qap.multistep.evaluate [--alpha 0.1 --lam 0 --eps 2] [--costs-tag T]
+    python -m qap.multistep.evaluate --compare          # graph sweep: val numbers per costs tag
+Output: $QAP_DATA_ROOT/week3/eval[_<T>]/results_<split>.json and summary.json
 """
 
 from __future__ import annotations
 
 import argparse
 import math
-from collections import defaultdict
+import os
+from collections import Counter, defaultdict
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
@@ -64,7 +72,35 @@ VARIANTS = {
     "sap_nocap": dict(mode="knn", stat="pess", xgoal=False, cap=False),
     "sap_xgoal": dict(mode="knn", stat="pess", xgoal=True, cap=True),
     "sap_tau_tuned": dict(mode="knn", stat="pess", xgoal=False, cap=True, tuned=True),
+    "sap_direct_xgoal": dict(mode="direct", stat="pess", xgoal=True, cap=True),
 }
+FAMILIES = {"graph": ("sap", "sap_xgoal"), "direct": ("sap_direct", "sap_direct_xgoal")}
+BASELINES = ("dropdtw", "vlm_scene")
+
+
+def compare_tags() -> None:
+    """Graph sweep: val results of every week3/eval*/ run side by side (test is not shown, so the
+    setting is chosen on val only). Pick the tag, then read its test numbers in its own log."""
+    rows = []
+    for d in sorted(sub("week3").glob("eval*")):
+        p = d / "summary.json"
+        if not p.exists():
+            continue
+        sm = load_json(p)
+        v = sm.get("splits", {}).get("val", {})
+        tag = d.name[len("eval_"):] if d.name.startswith("eval_") else "(default)"
+        f = lambda k: v.get(k, {}).get("macro_f1", float("nan"))
+        rows.append((tag, sm.get("tau", {}).get("sap", {}).get("finite_frac", float("nan")),
+                     sm.get("tau", {}).get("sap_xgoal", {}).get("finite_frac", float("nan")),
+                     f("sap"), f("sap_xgoal"), f("sap_direct"), f("sap_direct_xgoal"),
+                     v.get("go_no_go", {}).get("go_by_family", {})))
+    if not rows:
+        raise SystemExit("no week3/eval*/summary.json: run STAGE=eval first")
+    print(f"{'costs tag':14s} {'finite':>7s} {'fin_xg':>7s} {'sap':>6s} {'sap_xg':>7s} {'direct':>7s} {'dir_xg':>7s}  val go by family")
+    for t, a, b, c, d_, e, g, go in rows:
+        print(f"{t:14s} {a:7.2f} {b:7.2f} {c:6.3f} {d_:7.3f} {e:7.3f} {g:7.3f}  {go}")
+    best = max(rows, key=lambda r: (r[3], r[4]))
+    print(f"best graph setting on val (sap macro-F1, then sap_xgoal): {best[0]}")
 
 
 # --------------------------------------------------------------------- costs
@@ -343,9 +379,18 @@ def main() -> None:
     ap.add_argument("--eps", type=float, default=2.0, help="soft-label temperature (transitions)")
     ap.add_argument("--seeds", type=int, default=24)
     ap.add_argument("--boot", type=int, default=1000)
+    ap.add_argument("--costs-tag", default=None, help="read week3/costs_<tag>, write week3/eval_<tag>")
+    ap.add_argument("--compare", action="store_true", help="print val results of every costs tag and exit")
     args = ap.parse_args()
+    if args.compare:
+        compare_tags()
+        return
+    if args.costs_tag is not None:
+        os.environ["QAP_COSTS_TAG"] = args.costs_tag
+    tag = os.environ.get("QAP_COSTS_TAG", "")
+    print(f"costs from {costs_dir()}", flush=True)
 
-    out_dir = sub("week3", "eval")
+    out_dir = sub("week3", f"eval_{tag}" if tag else "eval")
     inst = {s: (load_json(sub("week3") / f"instances_{s}.json") if (sub("week3") / f"instances_{s}.json").exists() else [])
             for s in ("calib", "val", "test")}
     if not inst["calib"]:
@@ -387,9 +432,26 @@ def main() -> None:
     vlm = {}
     for s in inst:
         p = sub("week3", "visual") / f"vlm_{s}.json"
-        vlm[s] = {k: v["labels"] for k, v in load_json(p).items()} if p.exists() else None
+        if not p.exists():
+            vlm[s] = None
+            continue
+        # re-read the saved raw answers with the current parser (no new VLM run needed)
+        from qap.multistep.visual import parse_decisions_info
+        n_steps = {x["id"]: x["n_steps"] for x in inst[s]}
+        vlm[s], how, covered, total = {}, Counter(), 0, 0
+        for k, v in load_json(p).items():
+            M = n_steps.get(k, len(v["labels"]))
+            labs, mode, n_cov = parse_decisions_info(v.get("raw", ""), M) if "raw" in v else (v["labels"], "saved", M)
+            vlm[s][k] = labs
+            how[mode] += 1
+            covered += n_cov
+            total += M
+        print(f"VLM {s}: answers read as {dict(how)}; {covered}/{total} steps answered (the rest count as abstain); "
+              f"labels {dict(Counter(l for v in vlm[s].values() for l in v))}")
 
-    summary = dict(alpha=args.alpha, lam=args.lam, eps=args.eps, tau=tau_info, dropdtw_percentile=p_drop, splits={})
+    summary = dict(alpha=args.alpha, lam=args.lam, eps=args.eps, tau=tau_info, dropdtw_percentile=p_drop, splits={},
+                   costs_tag=tag, primary=None, primary_chosen_on="val")
+    primary = None
     for split in ("val", "test"):
         I = inst[split]
         if not I:
@@ -421,8 +483,8 @@ def main() -> None:
         # go / no-go (proposal Week 3): SAP clearly above Drop-DTW and the VLM chooser, with and
         # without the scene's own goal nodes; realise-vs-abstain differences reported alongside
         gng = {}
-        for m_ in ("sap", "sap_xgoal"):
-            for b in ("dropdtw", "vlm_scene"):
+        for m_ in [m for fam in FAMILIES.values() for m in fam]:
+            for b in BASELINES:
                 key = f"{m_}_vs_{b}"
                 if b in preds:
                     d = bootstrap(I, preds[m_], preds[b], n=args.boot)
@@ -432,9 +494,19 @@ def main() -> None:
                     gng[key] = dict(available=False)
         if "vlm" in preds:      # diagnostic only: the VLM's own C / S choices
             gng["sap_vs_vlm_raw"] = dict(diff=bootstrap(I, preds["sap"], preds["vlm"], n=args.boot), diagnostic=True)
-        decisive = [g for k, g in gng.items() if not g.get("diagnostic")]
-        res["go_no_go"] = dict(vs=gng, go=bool(decisive) and all(g.get("above", False) for g in decisive),
-                               missing=[k for k, g in gng.items() if g.get("available") is False])
+        if primary is None:          # chosen on the first split evaluated (val) and kept for test
+            mf = {fam: res["methods"][ms[0]]["macro_f1"] for fam, ms in FAMILIES.items()}
+            primary = "direct" if mf["direct"] > mf["graph"] else "graph"
+            summary["primary"] = primary
+            print(f"\nprimary family chosen on {split}: {primary}  (macro-F1 {mf})")
+
+        def fam_go(fam):
+            ks = [f"{m}_vs_{b}" for m in FAMILIES[fam] for b in BASELINES]
+            return all(gng[k].get("above", False) for k in ks)
+
+        missing = [k for k, g in gng.items() if g.get("available") is False]
+        res["go_no_go"] = dict(vs=gng, primary=primary, go=fam_go(primary) and not missing,
+                               go_by_family={fam: fam_go(fam) for fam in FAMILIES}, missing=missing)
         # Theorem 4: errors by margin
         M = extras.get("margins", [])
         if M:
@@ -456,7 +528,8 @@ def main() -> None:
             risk = np.cumsum(er[order]) / np.arange(1, len(er) + 1)
             res["risk_coverage"] = {f"{c:.1f}": float(risk[max(0, int(math.ceil(c * len(er))) - 1)]) for c in (0.5, 0.8, 0.9, 1.0)}
             res["aurc"] = float(risk.mean())
-        res["breakdown"] = {k: breakdown(I, preds[k]) for k in ("sap", "sap_xgoal", "dropdtw", "vlm_scene", "vlm", "orca")
+        res["breakdown"] = {k: breakdown(I, preds[k]) for k in ("sap", "sap_xgoal", "sap_direct", "sap_direct_xgoal",
+                                                                 "dropdtw", "vlm_scene", "vlm", "orca")
                             if k in preds}
         res["lambda_sweep"] = {}
         for lam in args.lams:
@@ -482,9 +555,11 @@ def main() -> None:
                 continue
             d, d2 = g["diff"], g.get("realise_diff")
             extra = f"  [realise {d2['lo']:+.3f}, {d2['hi']:+.3f}]" if d2 else ""
-            tag = "diagnostic" if g.get("diagnostic") else ("above" if g["above"] else "NOT above")
-            print(f"  {k:26s} [{d['lo']:+.3f}, {d['hi']:+.3f}]{extra}  {tag}")
-        print(f"  GO = {res['go_no_go']['go']}" + (f"  (missing: {res['go_no_go']['missing']})" if res['go_no_go']['missing'] else ""))
+            mark = "diagnostic" if g.get("diagnostic") else ("above" if g["above"] else "NOT above")
+            print(f"  {k:30s} [{d['lo']:+.3f}, {d['hi']:+.3f}]{extra}  {mark}")
+        gn = res["go_no_go"]
+        print(f"  go by family: {gn['go_by_family']}")
+        print(f"  GO ({primary}, chosen on val) = {gn['go']}" + (f"  (missing: {gn['missing']})" if gn["missing"] else ""))
     save_json(summary, out_dir / "summary.json")
     print(f"\nresults in {out_dir}")
 

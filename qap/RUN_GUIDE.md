@@ -515,11 +515,12 @@ anywhere in the queue. Times are estimates until we have run them.
 |---|---|---|---|---|---|
 | 0 | download Qwen2.5-VL-7B | login node | – | – | ~10 min |
 | 1 | SAP unit tests + Prop. 6 figure | `STAGE=tests` | no¹ | – | < 5 min |
-| 2 | step bank (attempt + play + image per scene) | `STAGE=stepbank` | yes² | Week 2 stage 1 | 2–3 h |
-| 3 | test-time graphs and reach costs | `STAGE=costs` | yes | 2, Week 2 stage 5 | 1–2 h |
+| 2 | step bank (attempt + play + image per scene) | `STAGE=stepbank` | yes² | Week 2 stage 1 | 2 h 20 min (measured) |
+| 3 | test-time graphs and reach costs | `STAGE=costs` | yes | 2, Week 2 stage 5 | 2 min (measured) |
 | 4 | compose multi-step instances | `STAGE=compose` | no¹ | 2 | < 1 min |
-| 5 | DINOv2 features + VLM chooser | `STAGE=visual` | yes | 0, 4 | 2–4 h |
-| 6 | evaluation + go/no-go | `STAGE=eval` | no¹ | 3, 4 (5 for the baselines) | 10–30 min |
+| 5 | DINOv2 features + VLM chooser | `STAGE=visual` | yes | 0, 4 | 78 min (measured, first run) |
+| 6 | evaluation + go/no-go | `STAGE=eval` | no¹ | 3, 4 (5 for the baselines) | < 1 min (measured) |
+| 6b | graph sweep (costs + eval per setting) | `STAGE=sweep` | yes | 2, 4, 5 | ~15 min |
 | 7 | goal head g_φ + segmentation | `STAGE=goalhead` | yes | Week 1 corpus | ~1 h |
 
 ¹ CPU work. The script still asks for a GPU because of the shared `#SBATCH` header; add
@@ -586,7 +587,9 @@ One robot scene per (task, grade, seed), recorded once and reused by every metho
   states. The attempt's other frames are not kept as graph nodes, because they would hand the
   graph the planner's own path.
 
-Resumable: scenes already on disk are skipped. The last log line sums scenes, planner successes
+Resumable: scenes already on disk in the current format are skipped. Scenes saved before the
+`entry_objidx` fix (their `entry_obj` held object indices instead of the entry object states, which
+crashed stage 3) are redone in place. The last log line sums scenes, planner successes
 and errors. G4 should have 0 successes; G0, G1 and G3 should look like Week 2's `validate`.
 
 ### 3. Test-time graphs and reach costs (GPU)
@@ -612,7 +615,12 @@ Edges and outputs:
   25% quantile of the scene's distances (`--dmax auto`).
 - **Distances among [s0, W, G]:** graph shortest paths (`knn`) or d_θ itself (`direct`), each with
   the pessimistic and the mean-only price.
-- **Output:** `$QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz`.
+- **Output:** `$QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz` (with `--tag T`:
+  `week3/costs_<T>/`, used by the sweep in 6b).
+- **Connectivity:** per task and grade, the log prints on how many feasible scenes the kNN
+  graph has a path s0 → W, W → G and s0 → W → G. If the last count is far below the number of
+  scenes, SAP will drop those steps (τ becomes infinite in stage 6); the first two counts say
+  which hop breaks.
 
 Resumable; `--overwrite` recomputes.
 
@@ -673,6 +681,7 @@ macro-F1 on `calib`. All methods get oracle intent.
 | `sap` | QAP: kNN graph, pessimistic d_θ, conformal τ, capacities |
 | `sap_direct` / `sap_mean` / `sap_nocap` | no graph / no std term / no capacity bookkeeping |
 | `sap_xgoal` | goal nodes only from the other grades of the layout (leak check, see below) |
+| `sap_direct_xgoal` | `sap_direct` with the same leak check |
 | `sap_tau_tuned` | τ tuned for accuracy instead of conformal |
 | `orca` | ordered coverage, no drops: every step realised |
 | `dropdtw` | Drop-DTW, human frames vs robot images, DINOv2 cosine, percentile drops |
@@ -689,8 +698,13 @@ Output: `$QAP_DATA_ROOT/week3/eval/results_{val,test}.json` and `summary.json`. 
 one table per split (macro-F1 with 95% CI, realise-vs-abstain F1, accuracy, then the executor
 columns), followed by one go/no-go line per comparison.
 
-- **Go/no-go:** `go_no_go.go` on `val` is true when the 95% CI of macro-F1(m) − macro-F1(b) is
-  above 0 for all four pairs: m ∈ {`sap`, `sap_xgoal`}, b ∈ {`dropdtw`, `vlm_scene`}.
+- **Go/no-go:** `go_no_go.go` is true when the 95% CI of macro-F1(m) − macro-F1(b) is above 0
+  for all four pairs of the primary family: m ∈ {main, its xgoal}, b ∈ {`dropdtw`, `vlm_scene`}.
+  - Families: graph = {`sap`, `sap_xgoal`} (pre-registered) and direct = {`sap_direct`,
+    `sap_direct_xgoal`}. The primary family is the one whose main variant scores higher on
+    **val** (ties: graph), and the same family is used on test. The log prints
+    `primary family chosen on val` and `go by family`. Picking direct is a post-hoc choice made
+    on val only; report it as such (`summary.json`: `primary`, `primary_chosen_on`).
   - Requiring `sap_xgoal` means a go cannot come only from goal nodes left by the scene's own
     planner attempt (the leak described at the end of this section).
   - The realise-vs-abstain difference is printed in brackets on each line, for information.
@@ -712,6 +726,25 @@ columns), followed by one go/no-go line per comparison.
 - **Also reported:** `risk_coverage` of the soft posteriors (ε = 2 transitions), `lambda_sweep`
   (λ ∈ {0, 1, 2, 5, 10}), and `orca_coverage`, which shows Proposition 6 on real costs:
   coverage after an infeasible step against instances without one.
+
+### 6b. Graph sweep (GPU, after a failed graph go/no-go)
+
+```bash
+sbatch -J w3_sweep --export=ALL,STAGE=sweep qap/scripts/week3.sbatch
+grep -E "^===|graph paths|tau\[sap|primary family|GO \(" w3_sweep_<jobid>.out
+```
+
+The first run (k = 10, D_max = 25% quantile) connected only 26% of the feasible calibration
+scenes, so τ was infinite and `sap` dropped almost every step. The sweep re-runs stage 3 and
+stage 6 for each setting in `SWEEP` (default `k10_q050:10:q0.5 k10_inf:10:inf k30_inf:30:inf`,
+i.e. a looser cutoff, no cutoff, and no cutoff with 30 neighbours), each into its own
+`week3/costs_<tag>/` and `week3/eval_<tag>/`. It also re-runs stage 6 on the default graph, so
+every run has `sap_direct_xgoal`. It ends with `evaluate --compare`, a table of **val** numbers
+only (finite-cost share on calib, macro-F1 of the four SAP variants, go by family) per setting.
+
+Choose the setting on that val table, then read only that setting's test numbers in its
+`eval_<tag>/summary.json`. To rerun stage 6 alone on a setting:
+`sbatch -J w3_eval --gres=none --export=ALL,STAGE=eval,COSTS_TAG=<tag> qap/scripts/week3.sbatch`.
 
 ### 7. Goal head g_φ and segmentation (GPU)
 
@@ -776,6 +809,6 @@ runs/<name>/{ckpt.pt|policy.pt,log.jsonl,config.json}
 graded/validation.json                labels/{planner_feasibility.json,triples/,prauc_results.json,goal_reaching_*.json}
 week3/stepbank/<task>/<grade>/s<seed>.{npz,json}   week3/costs/<task>/<grade>/s<seed>.npz, costs/config.json
 week3/instances_{calib,val,test}.json   week3/visual/{dino_<split>.npz,vlm_<split>.json}
-week3/eval/{results_val.json,results_test.json,summary.json}   week3/goalhead/*.json   week3/figures/prop6_*
+week3/eval[_<tag>]/{results_val.json,results_test.json,summary.json}   week3/costs_<tag>/ (sweep)   week3/goalhead/*.json   week3/figures/prop6_*
 logs/*.log
 ```

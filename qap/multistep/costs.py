@@ -20,13 +20,18 @@ directly. Saved to $QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz:
   n_w, n_g          node layout: 0 = s0, 1..n_w = W, n_w+1.. = G
   g_grade           grade of each goal node (for the xgoal variant)
 
-    python -m qap.multistep.costs --ckpt $QAP_DATA_ROOT/runs/tmd_iqe_k5/ckpt.pt [--k 10 --dmax auto]
+    python -m qap.multistep.costs --ckpt $QAP_DATA_ROOT/runs/tmd_iqe_k5/ckpt.pt [--k 10 --dmax auto] [--tag T]
+
+--tag T writes to week3/costs_<T>/ instead (graph sweep); evaluate reads the same folder with
+--costs-tag T (or QAP_COSTS_TAG). Per task, the log reports how many scenes have a graph path
+for each hop (s0 -> W, W -> G, s0 -> W -> G), to show where a disconnected graph breaks.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -43,8 +48,23 @@ from qap.sap.graph import compact_matrix, default_dmax, load_distance, pairwise
 KEYS = ("robot", "obj", "events", "cat")
 
 
-def costs_dir() -> Path:
-    return sub("week3", "costs")
+def costs_dir(tag: Optional[str] = None) -> Path:
+    """week3/costs, or week3/costs_<tag> for a graph-sweep setting (tag from QAP_COSTS_TAG if not given)."""
+    tag = os.environ.get("QAP_COSTS_TAG", "") if tag is None else tag
+    return sub("week3", f"costs_{tag}" if tag else "costs")
+
+
+def hops(r: Dict, stat: str = "pess") -> Dict[str, bool]:
+    """Which hops of the kNN graph have a finite path: s0 -> W, W -> G, and s0 -> W -> G."""
+    D = r[f"D_knn_{stat}"]
+    n_w, n_g = int(r["n_w"]), int(r["n_g"])
+    W, G = np.arange(1, 1 + n_w), np.arange(1 + n_w, 1 + n_w + n_g)
+    if not n_w or not n_g:
+        return dict(s0_w=False, w_g=False, full=False)
+    sw = D[0, W]
+    wg = D[np.ix_(W, G)]
+    return dict(s0_w=bool(np.isfinite(sw).any()), w_g=bool(np.isfinite(wg).any()),
+                full=bool(np.isfinite(sw[:, None] + wg).any()))
 
 
 def load_scene(p: Path) -> Optional[Dict]:
@@ -53,6 +73,8 @@ def load_scene(p: Path) -> Optional[Dict]:
     meta = json.load(open(p.with_suffix(".json"), encoding="utf-8"))
     with np.load(p) as z:
         d = {k: z[k] for k in z.files}
+    if "entry_objidx" not in d:
+        raise RuntimeError(f"{p} is from the old step-bank format (entry_obj overwritten): rerun STAGE=stepbank")
     d["meta"] = meta
     return d
 
@@ -79,7 +101,7 @@ def target_objects(scenes: Dict[str, Dict[int, Dict]]) -> Dict[str, int]:
 
 
 def entries(sc: Dict, target: int, cap: int) -> Dict[str, np.ndarray]:
-    own = np.nonzero(sc["entry_obj"] == target)[0] if target >= 0 else np.arange(len(sc["entry_obj"]))
+    own = np.nonzero(sc["entry_objidx"] == target)[0] if target >= 0 else np.arange(len(sc["entry_objidx"]))
     play = sc["play_onset_idx"][sc["play_onset_obj"] == target] if target >= 0 else sc["play_onset_idx"]
     parts = [_part(sc, "entry", own[:cap]), _part(sc, "play", play[: max(0, cap - len(own))])]
     return {k: np.concatenate([p[k] for p in parts]) for k in KEYS}
@@ -139,7 +161,11 @@ def main() -> None:
     ap.add_argument("--tasks", nargs="*", default=None)
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--tag", default=None, help="write to week3/costs_<tag> (graph sweep)")
     args = ap.parse_args()
+    if args.tag is not None:
+        os.environ["QAP_COSTS_TAG"] = args.tag
+    print(f"k={args.k} dmax={args.dmax} dmax_q={args.dmax_q} -> {costs_dir()}", flush=True)
 
     ens, unit = load_distance(args.ckpt, args.device)
     print(f"distance {args.ckpt} ({len(ens)} members), {unit:.4f} units per transition", flush=True)
@@ -158,19 +184,30 @@ def main() -> None:
                     scenes[gdir.name][int(sc["meta"]["seed"])] = sc
         targets = target_objects(scenes)
         print(f"{task}: grades {sorted(scenes)}, target objects {targets}", flush=True)
+        conn = {}                                  # grade -> Counter of finite hops (feasible scenes only)
         for grade, by_seed in sorted(scenes.items()):
+            c = conn.setdefault(grade, Counter())
             for seed in sorted(by_seed):
                 out = costs_dir() / task / grade / f"s{seed}.npz"
                 if out.exists() and not args.overwrite:
-                    continue
-                rng = np.random.default_rng(seed)
-                r = build_scene(ens, unit, args.device, task, grade, seed, scenes, targets, args, rng)
-                if r is None:
-                    continue
-                out.parent.mkdir(parents=True, exist_ok=True)
-                np.savez_compressed(out, **r)
-                n += 1
+                    with np.load(out) as z:
+                        r = {k: z[k] for k in z.files}
+                else:
+                    rng = np.random.default_rng(seed)
+                    r = build_scene(ens, unit, args.device, task, grade, seed, scenes, targets, args, rng)
+                    if r is None:
+                        continue
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    np.savez_compressed(out, **r)
+                    n += 1
+                if by_seed[seed]["meta"]["planner_success"]:
+                    c["n"] += 1
+                    c.update(k for k, ok in hops(r).items() if ok)
         print(f"  {n} scenes done, {(time.time() - t0) / 60:.1f} min", flush=True)
+        for grade, c in sorted(conn.items()):
+            if c["n"]:
+                print(f"    {grade} graph paths on {c['n']} feasible scenes: s0->W {c['s0_w']}, W->G {c['w_g']}, "
+                      f"s0->W->G {c['full']}", flush=True)
     save_json(dict(ckpt=str(args.ckpt), unit=unit, k=args.k, dmax=args.dmax, dmax_q=args.dmax_q, nmax=args.nmax,
                    wmax=args.wmax, gmax=args.gmax, kappa=args.kappa), costs_dir() / "config.json")
     print(f"wrote {n} scene cost files to {costs_dir()}")
