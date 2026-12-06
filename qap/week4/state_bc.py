@@ -61,24 +61,24 @@ def from_delta(d: torch.Tensor, qpos: torch.Tensor) -> torch.Tensor:
 
 # --------------------------------------------------------------------- models
 class Backbone(nn.Module):
-    def __init__(self, n_cat: int, emb: int = 256):
+    def __init__(self, n_cat: int, emb: int = 256, k: int = K_DEMO):
         super().__init__()
         from qap.quasimetric.encoder import EncoderConfig, ObjectTokenEncoder
         self.enc = ObjectTokenEncoder(EncoderConfig(num_categories=n_cat, d_model=256, n_layers=4, out_dim=emb))
-        self.emb = emb
+        self.emb, self.k = emb, k
 
     def forward(self, s, demo):
-        """s: state batch [B]; demo: state batch [B * K] -> (z_s [B, E], z_demo [B, K, E])."""
+        """s: state batch [B]; demo: conditioning states [B * k] -> (z_s [B, E], z_demo [B, k, E])."""
         zs = self.enc(s)
-        zd = self.enc(demo).view(zs.shape[0], K_DEMO, -1)
+        zd = self.enc(demo).view(zs.shape[0], self.k, -1)
         return zs, zd
 
 
 class StateACT(nn.Module):
-    def __init__(self, n_cat: int, emb: int = 256, latent: int = 32, kl: float = 10.0):
+    def __init__(self, n_cat: int, emb: int = 256, latent: int = 32, kl: float = 10.0, k: int = K_DEMO):
         super().__init__()
-        self.cfg = dict(kind="act", n_cat=n_cat, emb=emb, latent=latent, kl=kl)
-        self.bb = Backbone(n_cat, emb)
+        self.cfg = dict(kind="act", n_cat=n_cat, emb=emb, latent=latent, kl=kl, k=k)
+        self.bb = Backbone(n_cat, emb, k)
         self.act_in = nn.Linear(ACT_DIM, emb)
         self.pos = nn.Parameter(torch.randn(H + 2, emb) * 0.02)
         enc = nn.TransformerEncoderLayer(emb, 8, 4 * emb, 0.0, batch_first=True, norm_first=True)
@@ -115,7 +115,7 @@ class StateACT(nn.Module):
 
 
 class StateDP(nn.Module):
-    def __init__(self, n_cat: int, emb: int = 256, train_steps: int = 100, infer_steps: int = 10):
+    def __init__(self, n_cat: int, emb: int = 256, train_steps: int = 100, infer_steps: int = 10, k: int = K_DEMO):
         super().__init__()
         import sys
 
@@ -123,9 +123,9 @@ class StateDP(nn.Module):
         sys.path.insert(0, str(REPO_ROOT))
         from examples.baselines.diffusion_policy.diffusion_policy.conditional_unet1d import ConditionalUnet1D
 
-        self.cfg = dict(kind="dp", n_cat=n_cat, emb=emb, train_steps=train_steps, infer_steps=infer_steps)
-        self.bb = Backbone(n_cat, emb)
-        self.unet = ConditionalUnet1D(input_dim=ACT_DIM, global_cond_dim=emb * (1 + K_DEMO), down_dims=[256, 512, 1024])
+        self.cfg = dict(kind="dp", n_cat=n_cat, emb=emb, train_steps=train_steps, infer_steps=infer_steps, k=k)
+        self.bb = Backbone(n_cat, emb, k)
+        self.unet = ConditionalUnet1D(input_dim=ACT_DIM, global_cond_dim=emb * (1 + k), down_dims=[256, 512, 1024])
         self._sched = None
 
     def scheds(self):

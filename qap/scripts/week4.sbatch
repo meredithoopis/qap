@@ -7,6 +7,11 @@
 #     sbatch -J w4_labels    --export=ALL,STAGE=labels      qap/scripts/week4.sbatch   # alignment variants (oracle intent)
 #     sbatch -J w4_exec      --export=ALL,STAGE=exec,TIERS=oracle qap/scripts/week4.sbatch
 #     sbatch -J w4_official  --export=ALL,STAGE=official    qap/scripts/week4.sbatch
+#   learned executor: goal-conditioned action chunking (gcact) next to AWR, chosen on calib scenes
+#     sbatch -J w4_gc        --export=ALL,STAGE=gc_train    qap/scripts/week4.sbatch
+#     sbatch -J w4_exec_cal  --export=ALL,STAGE=exec,TIERS=oracle,SPLITS=calib,EXECUTOR=gcact qap/scripts/week4.sbatch
+#     sbatch -J w4_exec_cal  --export=ALL,STAGE=exec,TIERS=oracle,SPLITS=calib,EXECUTOR=awr   qap/scripts/week4.sbatch
+#     (then STAGE=exec / STAGE=official with EXECUTOR=gcact for val / test and the official lists)
 #   perception tier (after setup: masks, cameras.json, FoundationPose env)
 #     sbatch -J w4_objects   --export=ALL,STAGE=objects     qap/scripts/week4.sbatch   # then review the maps
 #     sbatch -J w4_check     --export=ALL,STAGE=clips_check qap/scripts/week4.sbatch   # then fill depth_scale
@@ -56,6 +61,8 @@ STAGE=${STAGE:?pass --export=ALL,STAGE=<stage> (see the header)}
 PROCS=${PROCS:-$(( ${SLURM_CPUS_PER_TASK:-16} - 1 ))}
 DIST=${DIST:-tmd_iqe}                          # Week 2 distance
 TIERS=${TIERS:-oracle}                         # exec: oracle | perceived_bank | perceived_play
+SPLITS=${SPLITS:-"val test"}                   # exec: instance splits (calib = choose the executor)
+EXECUTOR=${EXECUTOR:-awr}                      # exec / official: awr (Week 2) | gcact (qap.week4.gc_act)
 POOLS=${POOLS:-"bank play"}                    # perceived: goal-candidate pools
 KIND=${KIND:-act}                              # state_*: act | dp
 METHOD=${METHOD:-act}                          # ig_*: act | dp | xskill
@@ -80,6 +87,14 @@ need_gpu() {
     || { echo "GPU $CUDA_VISIBLE_DEVICES on $(hostname) is assigned but CUDA cannot open it; resubmit (another node: --exclude=$(hostname)) or ask the admin"; exit 1; }
 }
 need() { [[ -e "$1" ]] || { echo "missing $1 ${2:-}"; exit 1; }; }
+exec_policy() {   # POLICY and EXEC_TAG of the chosen learned executor
+  case "$EXECUTOR" in
+    awr)   POLICY=$R/awr_main/policy.pt; EXEC_TAG="" ;;
+    gcact) POLICY=$R/gc_act/policy.pt;   EXEC_TAG="--tag gcact" ;;
+    *) echo "EXECUTOR must be awr or gcact"; exit 1 ;;
+  esac
+  need "$POLICY" "(EXECUTOR=$EXECUTOR; gcact needs STAGE=gc_train first)"
+}
 
 # IG training: same flags as IG's reference runs (45-task corpus), resumable, own feature cache
 ig_common="--human-root $QAP_HUMAN_ROOT --sim-root $SIM_ROOT \
@@ -160,15 +175,20 @@ case "$STAGE" in
     done ;;
   labels)     # 4.6: labels of every labelling method (CPU, minutes)
     python -m qap.week4.labels ;;
-  exec)       # 4.7: AWR executor rollouts per scene (and per clip for the perceived tiers)
-    need "$R/awr_main/policy.pt"
+  gc_train)   # 4.7a: goal-conditioned action-chunking executor (alternative to AWR)
+    need_gpu
+    python -m qap.week4.gc_act --steps "${GC_STEPS:-100000}" ;;
+  exec)       # 4.7: learned-executor rollouts per scene (and per clip for the perceived tiers)
+    exec_policy
     for t in $TIERS; do
-      echo "== tier $t"
-      python -m qap.week4.executor --policy "$R/awr_main/policy.pt" --tier "$t" --procs "$PROCS"
+      echo "== tier $t, executor $EXECUTOR, splits $SPLITS"
+      # shellcheck disable=SC2086
+      python -m qap.week4.executor --policy "$POLICY" --tier "$t" --splits $SPLITS --procs "$PROCS" $EXEC_TAG
     done ;;
-  official)   # 4.8: QAP (oracle goal, AWR) on IG's seen / unseen lists
-    need "$R/awr_main/policy.pt"
-    python -m qap.week4.official --policy "$R/awr_main/policy.pt" --procs "$PROCS" ;;
+  official)   # 4.8: QAP (oracle goal, learned executor) on IG's seen / unseen lists
+    exec_policy
+    # shellcheck disable=SC2086
+    python -m qap.week4.official --policy "$POLICY" --procs "$PROCS" $EXEC_TAG ;;
   state_train) # 4.9a: state-based ACT / DP on object tokens
     need_gpu
     python -m qap.week4.state_bc train --kind "$KIND" ;;

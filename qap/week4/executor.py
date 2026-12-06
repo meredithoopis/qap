@@ -8,9 +8,15 @@ the scene is reset to its seed and pi(a | s, subgoal) runs towards w (until an a
 object w touches, or --budget-w steps), then towards g (--budget-g steps). Success is the task's
 success predicate. Each (scene[, clip]) is rolled out once and reused by every labelling method:
 a method that realises the step gets this outcome, a method that drops it gets nothing.
--> week4/exec/<tier>.json   {key: {success, reached_w, steps}}
+-> week4/exec/<tier>[_<tag>].json   {key: {success, reached_w, steps}}
+
+The policy is the Week 2 AWR policy or the goal-conditioned chunking executor of
+qap.week4.gc_act (the checkpoint says which); give the second one --tag gcact so its rollouts
+are stored apart. --splits calib rolls out the calibration scenes, to choose between executors
+without looking at val / test.
 
     python -m qap.week4.executor --policy $R/awr_main/policy.pt --tier oracle --procs 15
+    python -m qap.week4.executor --policy $R/gc_act/policy.pt --tier oracle --tag gcact --procs 15
 """
 
 from __future__ import annotations
@@ -89,6 +95,8 @@ def two_phase(rec, pol, tg: Dict, seed: int, budget_w: int, budget_g: int, devic
     keys = [f"panda_wristcam-{i}" for i in (0, 1)]
     gw = state_from_arrays(tg["w"]["robot"], tg["w"]["obj"], tg["w"]["cat"], tg["w"]["events"], device=device)
     gg = state_from_arrays(tg["g"]["robot"], tg["g"]["obj"], tg["g"]["cat"], tg["g"]["events"], device=device)
+    if hasattr(pol, "begin"):                 # chunking executor: conditions on (w, g) together
+        pol.begin(gw, gg)
     # the object w touches, and with which arm (contact flags of the entry state)
     touch = [(arm, o) for o in range(tg["w"]["obj"].shape[0]) for arm in (0, 1)
              if tg["w"]["obj"][o, FLAG_INDEX[f"contact_{arm}"]] > 0.5]
@@ -112,7 +120,6 @@ def two_phase(rec, pol, tg: Dict, seed: int, budget_w: int, budget_g: int, devic
 
 def rollout_group(task: str, grade: str, items: List, policy: str, budget_w: int, budget_g: int,
                   device: str) -> Dict:
-    from qap.policy.awr import load_policy
     from qap.scenes.graded import make_graded_env
     from qap.state.categories import CategoryVocab
     from qap.state.recorder import StateRecorder
@@ -123,7 +130,8 @@ def rollout_group(task: str, grade: str, items: List, policy: str, budget_w: int
     except Exception as e:
         return {k: dict(error=f"{type(e).__name__}: {e}") for k, _ in items}
     rec = StateRecorder(env, task=task, level=str(spec["level"]))
-    pol = load_policy(Path(policy), device)
+    from qap.week4.gc_act import load_executor
+    pol = load_executor(Path(policy), device)
     vocab = CategoryVocab()
     for key, job in items:
         try:
@@ -156,10 +164,12 @@ def main() -> None:
     ap.add_argument("--chunk", type=int, default=8, help="rollouts per worker job")
     ap.add_argument("--procs", type=int, default=15)
     ap.add_argument("--device", default="cpu", help="policy device inside the workers")
+    ap.add_argument("--tag", default="", help="executor tag in the output name (gcact for qap.week4.gc_act)")
     args = ap.parse_args()
-    out = exec_dir() / f"{args.tier}.json"
+    out = exec_dir() / (f"{args.tier}_{args.tag}.json" if args.tag else f"{args.tier}.json")
     done = load_json(out) if out.exists() else {}
-    todo = {k: v for k, v in jobs_for(args.tier, args.splits).items() if k not in done or "error" in done[k]}
+    wanted = jobs_for(args.tier, args.splits)
+    todo = {k: v for k, v in wanted.items() if k not in done or "error" in done[k]}
     groups = defaultdict(list)
     for k, v in sorted(todo.items()):
         groups[(v["task"], v["grade"])].append((k, v))
@@ -178,7 +188,7 @@ def main() -> None:
                   flush=True)
     by = defaultdict(list)
     for k, v in done.items():
-        if "success" in v:
+        if k in wanted and "success" in v:
             by[k.split("/")[1]].append((v["success"], v["reached_w"]))
     print(json.dumps({g: dict(n=len(v), success=float(np.mean([a for a, _ in v])), reached_w=float(np.mean([b for _, b in v])))
                       for g, v in sorted(by.items())}, indent=1))

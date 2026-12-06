@@ -3,8 +3,9 @@
   A. Multi-step (val, test). Per labelling method: macro-F1 (bootstrap 95% CI), realise-vs-abstain
      F1, and end-to-end outcomes with two executors:
        planner  the scene's recorded planner attempt (Week 3 reference)
-       learned  the AWR policy's rollout (week4/exec/<tier>.json; perceived-intent methods use
-                their own tier's rollout for the step's clip, the others the oracle tier)
+       learned  a learned executor's rollout (week4/exec/<tier>[_<tag>].json; perceived-intent
+                methods use their own tier's rollout for the step's clip, the others the oracle
+                tier), one row per executor: awr (Week 2 AWR) and gcact (qap.week4.gc_act)
      Realise-all baselines (IG ACT / DP / XSkill, state ACT / DP) never abstain: their labels are
      ORCA's (every step realised with the scene's category) and their outcomes their own rollouts
      in the step's scene (week4/baselines/<name>/igsub.json).
@@ -34,6 +35,18 @@ from qap.common.paths import sub
 
 GRADES = ("G0", "G1", "G2", "G3", "G4")
 PERC_TIER = {"sap_perc_bank": "perceived_bank", "sap_perc_play": "perceived_play"}
+TIERS = ("oracle", "perceived_bank", "perceived_play")
+EXECUTORS = {"awr": "", "gcact": "gcact"}        # executor name -> output tag
+
+
+def exec_file(tier: str, ex: str) -> Path:
+    tag = EXECUTORS[ex]
+    return sub("week4", "exec") / (f"{tier}_{tag}.json" if tag else f"{tier}.json")
+
+
+def official_file(ex: str) -> Path:
+    tag = EXECUTORS[ex]
+    return sub("week4", "baselines", f"qap_oracle_{tag}" if tag else "qap_oracle") / "official.json"
 REALISE_ALL = {"ig_act": "IG ACT/DINOv2", "ig_dp": "IG DP/DINOv2", "ig_xskill": "IG XSkill",
                "state_act": "state ACT", "state_dp": "state DP"}
 NAMES = {"sap": "QAP (oracle intent)", "sap_perc_bank": "QAP (perceived, bank)",
@@ -108,19 +121,22 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
     if not ip.exists() or not lp.exists():
         return None
     inst, L = load_json(ip), load_json(lp)["labels"]
-    ex = {t: (load_json(exec_p) if (exec_p := sub("week4", "exec") / f"{t}.json").exists() else {})
-          for t in ("oracle", "perceived_bank", "perceived_play")}
+    ex = {(t, e): (load_json(exec_file(t, e)) if exec_file(t, e).exists() else {}) for t in TIERS for e in EXECUTORS}
     rows = {}
     for m, preds in L.items():
         gt, pr = flat(inst, preds)
         f = f1_scores(gt, pr)
         tier = PERC_TIER.get(m, "oracle")
-        learned = (lambda st, t=tier: lookup(ex[t], clip_key(st))) if tier != "oracle" \
-            else (lambda st: lookup(ex["oracle"], scene_key(st)))
+        key = clip_key if tier != "oracle" else scene_key
+        learned = {}
+        for e in EXECUTORS:
+            tab = ex[(tier, e)]
+            if tab:
+                learned[e] = outcomes(inst, preds, lambda st, t=tab, kf=key: lookup(t, kf(st)))
         rows[m] = dict(name=NAMES.get(m, m), macro_f1=f["macro_f1"], accuracy=f["accuracy"],
                        macro_f1_ci=bootstrap(inst, preds, n=boot) if boot else None,
                        realise_f1=f1_scores(realise(gt), realise(pr), classes=("R", "A"))["macro_f1"],
-                       planner=executor(inst, preds), learned=outcomes(inst, preds, learned) if ex[tier] else None)
+                       planner=executor(inst, preds), learned=learned)
     base = L.get("orca_chain")
     if base is not None:
         for name, title in REALISE_ALL.items():
@@ -131,7 +147,7 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
             gt, pr = flat(inst, base)
             rows[name] = dict(name=title, macro_f1=f1_scores(gt, pr)["macro_f1"],
                               realise_f1=f1_scores(realise(gt), realise(pr), classes=("R", "A"))["macro_f1"],
-                              planner=None, learned=outcomes(inst, base, lambda st, t=tab: lookup(t, scene_key(st))))
+                              planner=None, learned={"own": outcomes(inst, base, lambda st, t=tab: lookup(t, scene_key(st)))})
     return dict(n_instances=len(inst), n_steps=sum(len(x["steps"]) for x in inst), rows=rows)
 
 
@@ -146,15 +162,16 @@ def per_grade(splits: List[str]) -> Dict:
             for st in x["steps"]:
                 planner[scene_key(st)] = dict(success=bool(st["planner_success"]))
     sources = {"planner (reference)": planner}
-    for t in ("oracle", "perceived_bank", "perceived_play"):
-        p = sub("week4", "exec") / f"{t}.json"
-        if not p.exists():
-            continue
-        agg = defaultdict(list)
-        for k, v in load_json(p).items():
-            if "success" in v:
-                agg[k.split("__")[0]].append(bool(v["success"]))
-        sources[f"QAP learned ({t})"] = {k: dict(success=float(np.mean(v))) for k, v in agg.items()}
+    for t in TIERS:
+        for e in EXECUTORS:
+            p = exec_file(t, e)
+            if not p.exists():
+                continue
+            agg = defaultdict(list)
+            for k, v in load_json(p).items():
+                if "success" in v:
+                    agg[k.split("__")[0]].append(bool(v["success"]))
+            sources[f"QAP {e} ({t})"] = {k: dict(success=float(np.mean(v))) for k, v in agg.items()}
     for name, title in REALISE_ALL.items():
         p = sub("week4", "baselines", name) / "igsub.json"
         if p.exists():
@@ -203,12 +220,14 @@ def official(lists: List[str]) -> Dict:
     envs = official_envs(lists)
     split_of = {e: sp for sp, _, _, e in envs}
     sources = {}
-    p = sub("week4", "baselines", "qap_oracle") / "official.json"
-    if p.exists():
-        sources["QAP learned (oracle goal)"] = {e: v["success"] for e, v in load_json(p).items()
-                                               if v.get("success") is not None}
-        sources["planner (reference)"] = {e: v["planner_success"] for e, v in load_json(p).items()
-                                         if v.get("planner_success") is not None}
+    for ex in EXECUTORS:
+        p = official_file(ex)
+        if not p.exists():
+            continue
+        sources[f"QAP {ex} (oracle goal)"] = {e: v["success"] for e, v in load_json(p).items()
+                                             if v.get("success") is not None}
+        sources.setdefault("planner (reference)", {e: v["planner_success"] for e, v in load_json(p).items()
+                                                   if v.get("planner_success") is not None})
     for name in ("ig_act", "ig_dp", "ig_xskill"):
         r = ig_official(name)
         if r:
@@ -243,10 +262,9 @@ def markdown(res: Dict) -> str:
         for m, row in r["rows"].items():
             ci = row.get("macro_f1_ci")
             f1 = _f(row["macro_f1"]) + (f" [{_f(ci['lo'])}, {_f(ci['hi'])}]" if ci else "")
-            for exn in ("planner", "learned"):
-                e = row.get(exn)
-                if e is None:
-                    continue
+            execs = ([("planner", row["planner"])] if row.get("planner") else []) \
+                + [(f"learned: {k}", v) for k, v in (row.get("learned") or {}).items()]
+            for exn, e in execs:
                 L.append(f"| {row['name']} | {f1} | {_f(row['realise_f1'])} | {exn} | {_f(e['intents_achieved'])} | "
                          f"{_f(e['wasted_attempts'])} | {_f(e['false_abstention'])} | {_f(e['faithfulness'])} | "
                          f"{_f(e['instances_fully_achieved'])} | {e.get('missing', '')} |")
@@ -269,6 +287,14 @@ def markdown(res: Dict) -> str:
             L.append(f"| {src} | " + " | ".join(f"{_f(row[s]['success'])} ({row[s]['n']}/{row[s]['n_env']})"
                                                 for s in sps) + " |")
         L.append("")
+    cal = res.get("executor_choice_calib") or {}
+    if any(k.startswith("QAP ") for k in cal):
+        L += ["## D. Executor choice: oracle-tier success on the calibration scenes (choose here, not on val / test)", "",
+              "| executor | " + " | ".join(GRADES) + " |", "|---|" + "---|" * len(GRADES)]
+        for src, row in cal.items():
+            L.append(f"| {src} | " + " | ".join(f"{_f(row[g]['success'])} ({row[g]['n']}/{row[g]['n_scenes']})"
+                                                for g in GRADES) + " |")
+        L.append("")
     return "\n".join(L)
 
 
@@ -280,6 +306,10 @@ def main() -> None:
     args = ap.parse_args()
     res = dict(multistep={s: multistep(s, args.boot) for s in args.splits},
                per_grade=per_grade(args.splits), official=official(args.lists))
+    # executor choice: oracle-tier success on the calibration scenes only (never on val / test)
+    cal = per_grade(["calib"])["success"]
+    res["executor_choice_calib"] = {k: v for k, v in cal.items()
+                                    if k == "planner (reference)" or (k.startswith("QAP ") and k.endswith("(oracle)"))}
     save_json(res, sub("week4") / "results.json")
     md = markdown(res)
     Path(sub("week4") / "RESULTS.md").write_text(md, encoding="utf-8")

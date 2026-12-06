@@ -7,9 +7,10 @@ first contact-onset state is w and its last success state is g; then the scene i
 seed and the AWR policy runs pi(a | s, w) -> pi(a | s, g) (qap.week4.executor.two_phase) with
 budget_w + budget_g = 500. Seeds where the planner fails have no oracle goal: they count as
 failures and are reported (planner_success). Seeds 20000+ (disjoint from every earlier stage).
--> week4/baselines/qap_oracle/official.json   {env_id: {success, planner_success, episodes}}
+-> week4/baselines/qap_oracle[_<tag>]/official.json   {env_id: {success, planner_success, episodes}}
 
     python -m qap.week4.official --policy $R/awr_main/policy.pt [--episodes 10 --procs 15]
+    python -m qap.week4.official --policy $R/gc_act/policy.pt --tag gcact     (chunking executor)
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ from qap.common.io import load_json, save_json
 from qap.common.paths import sub
 
 
-def out_path() -> Path:
-    return sub("week4", "baselines", "qap_oracle") / "official.json"
+def out_path(tag: str = "") -> Path:
+    return sub("week4", "baselines", f"qap_oracle_{tag}" if tag else "qap_oracle") / "official.json"
 
 
 def node(arr: Dict[str, np.ndarray], t: int) -> Dict[str, np.ndarray]:
@@ -39,10 +40,10 @@ def run_env(job) -> tuple:
     env_id, task, level, seeds, policy, budget_w, budget_g, device = job
     from qap.common.envs import make_env, mp_solution
     from qap.common.timeout import time_limit, trial_timeout
-    from qap.policy.awr import load_policy
     from qap.state.categories import CategoryVocab
     from qap.state.recorder import StateRecorder
     from qap.week4.executor import two_phase
+    from qap.week4.gc_act import load_executor
 
     out = {}
     try:
@@ -51,7 +52,7 @@ def run_env(job) -> tuple:
     except Exception as e:
         return env_id, {s: dict(error=f"{type(e).__name__}: {e}") for s in seeds}
     rec = StateRecorder(env, task=task, level=level, sim_state_every=1000000)
-    pol = load_policy(Path(policy), device)
+    pol = load_executor(Path(policy), device)
     vocab = CategoryVocab()
     for seed in seeds:
         try:
@@ -96,8 +97,9 @@ def main() -> None:
     ap.add_argument("--budget-g", type=int, default=300)
     ap.add_argument("--procs", type=int, default=15)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--tag", default="", help="executor tag (gcact for qap.week4.gc_act)")
     args = ap.parse_args()
-    p = out_path()
+    p = out_path(args.tag)
     done: Dict = load_json(p) if p.exists() else {}
     envs = official_envs(args.lists)
     jobs: List[tuple] = []

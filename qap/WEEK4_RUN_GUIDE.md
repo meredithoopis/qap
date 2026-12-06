@@ -88,16 +88,18 @@ numpy, trimesh and FoundationPose's `estimater`, so the env needs nothing from t
 | 7 | perceived tokens + codes | `STAGE=tokens` | yes | 6, Week 3 goal head | ~2 min |
 | 8 | perceived goal sets + costs | `STAGE=perceived` | yes | 1, 7 | ~10 min |
 | 9 | labels of every method | `STAGE=labels` | no¹ | 1 (8 for the perceived rows) | ~5 min |
-| 10 | AWR executor rollouts | `STAGE=exec,TIERS=...` | renderer | 1 (8 for perceived tiers) | 1–3 h per tier |
-| 11 | QAP on the official lists | `STAGE=official` | renderer | Week 2 AWR | ~2 h |
+| 10a | train the chunking executor (gcact) | `STAGE=gc_train` | yes | Week 1–2 episodes | ~3 h |
+| 10b | choose the executor on calib scenes | `STAGE=exec,SPLITS=calib,EXECUTOR=awr|gcact` | renderer | 1, 10a | ~1 h each |
+| 10 | executor rollouts | `STAGE=exec,TIERS=...,EXECUTOR=...` | renderer | 1 (8 for perceived tiers) | 1–3 h per tier |
+| 11 | QAP on the official lists | `STAGE=official,EXECUTOR=...` | renderer | Week 2 AWR or 10a | ~2 h |
 | 12 | state ACT / DP: train, then roll out | `STAGE=state_train` / `state_eval`, `KIND=act|dp` | yes / renderer | Week 1–2 episodes | ~3 h + ~2 h each |
 | 13 | IG ACT / DP / XSkill: train, IG-Sub, official | `STAGE=ig_train` / `ig_igsub` / `ig_official`, `METHOD=act|dp|xskill` | yes | IG data | training: hours to a day each |
 | 14 | main table | `STAGE=table` | no¹ | any subset of the above | < 1 min |
 
 ¹ CPU work. Add `--gres=none` to `sbatch` if a GPU is hard to get.
 
-Two orders work. You can run the QAP chain without perception first (1 → 9 → 10 `oracle` → 11
-→ 14), so the table has numbers early. Then run the baselines and the perception tier. Rerun 9,
+Two orders work. You can run the QAP chain without perception first (1 → 9 → 10a → 10b → 10
+`oracle` → 11 → 14), so the table has numbers early. Then run the baselines and the perception tier. Rerun 9,
 10 (perceived tiers) and 14 whenever new pieces arrive. Every stage is resumable or idempotent.
 
 ### 1. Week 3 costs again (`STAGE=costs4`)
@@ -208,32 +210,56 @@ Every method below prices steps with the same d_θ reach costs:
 Output: `week4/labels_{val,test}.json`. The log prints macro-F1 per method; `sap` must match Week
 3 (stage 1).
 
+### 10a–10b. A better learned executor (`STAGE=gc_train`), chosen on calibration scenes
+
+The Week 2 AWR policy gets to the object but rarely finishes the task (see the caveats).
+`qap/week4/gc_act.py` adds a second executor, **gcact**. It uses the state ACT architecture
+(object-token transformer, CVAE, chunks of 16 actions), conditioned on the two subgoals (w, g)
+instead of demo key states. It trains on the same successful planner episodes as AWR, with the
+same held-out filter. Goals are relabelled in hindsight: g is the episode's last state half the
+time, otherwise a random later state, and w is the next contact onset before g (or g itself).
+At run time it conditions on (w, g) until it touches w's object, then on (g, g), and asks for a
+new chunk every 8 steps and whenever the phase changes.
+
+```bash
+sbatch -J w4_gc      --export=ALL,STAGE=gc_train qap/scripts/week4.sbatch
+sbatch -J w4_cal_gc  --export=ALL,STAGE=exec,TIERS=oracle,SPLITS=calib,EXECUTOR=gcact qap/scripts/week4.sbatch
+sbatch -J w4_cal_awr --export=ALL,STAGE=exec,TIERS=oracle,SPLITS=calib,EXECUTOR=awr   qap/scripts/week4.sbatch
+```
+
+The log's `w_before_g` is the share of training samples whose w comes before g; it should be
+well above 0. The two calibration runs only roll out the calibration scenes (calibration tasks,
+seeds disjoint from val). Stage 14 compares them in its section D. **Choose the executor there**,
+then use it for val / test and the official lists. Running both and reporting both is fine;
+choosing the one that looks better on test is not.
+
 ### 10. Executor rollouts (`STAGE=exec`)
 
 ```bash
-sbatch -J w4_exec  --export=ALL,STAGE=exec,TIERS=oracle qap/scripts/week4.sbatch
-sbatch -J w4_execp --export=ALL,STAGE=exec,TIERS="perceived_bank perceived_play" qap/scripts/week4.sbatch
+sbatch -J w4_exec  --export=ALL,STAGE=exec,TIERS=oracle,EXECUTOR=gcact qap/scripts/week4.sbatch
+sbatch -J w4_execp --export=ALL,STAGE=exec,TIERS="perceived_bank perceived_play",EXECUTOR=gcact qap/scripts/week4.sbatch
 ```
 
-For each scene of the val / test instances, the AWR policy first goes to w (the cheapest entry
-on the s0 → w → g path) and then to g, for at most 200 + 400 steps. Success is the task's own
+(`EXECUTOR=awr` is the default.) For each scene of the val / test instances, the executor first
+goes to w (the cheapest entry on the s0 → w → g path) and then to g, for at most 200 + 400 steps. Success is the task's own
 predicate. Each scene is rolled out once (once per clip for the perceived tiers), and every
 labelling method reuses that rollout. A method that drops a step skips its rollout. Output:
-`week4/exec/<tier>.json`, resumable (rerun to retry errors). The log ends with success and
+`week4/exec/<tier>.json` (AWR) or `week4/exec/<tier>_gcact.json`, resumable (rerun to retry
+errors). The log ends with success and
 reached-w rates by grade.
 
 ### 11. QAP on the official lists (`STAGE=official`)
 
 ```bash
-sbatch -J w4_official --export=ALL,STAGE=official qap/scripts/week4.sbatch
+sbatch -J w4_official --export=ALL,STAGE=official,EXECUTOR=gcact qap/scripts/week4.sbatch
 ```
 
 This covers IG's seen / unseen lists at 10 episodes per env id (seeds 20000+, at most 500
 steps). The planner first solves the same seed: its first contact state is w and its last
 success state is g. This is the oracle-goal tier, because without perception QAP has no goal for
-an official episode. The AWR policy then runs. Seeds the planner cannot solve count as failures,
-and the planner's success is reported next to QAP's. Output:
-`week4/baselines/qap_oracle/official.json`.
+an official episode. The chosen executor then runs. Seeds the planner cannot solve count as
+failures, and the planner's success is reported next to QAP's. Output:
+`week4/baselines/qap_oracle/official.json` (AWR) or `qap_oracle_gcact/official.json`.
 
 ### 12. State-based ACT / DP (`STAGE=state_train`, `STAGE=state_eval`)
 
@@ -286,22 +312,30 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
 - **A. Multi-step val / test.** Each row is a labelling method, with macro-F1 and its 95% CI,
   realise-vs-abstain F1, and two executors:
   - planner: the Week 3 reference;
-  - learned: AWR rollouts. The perceived rows use their own tier.
+  - learned: one row per executor that has rollouts (`awr`, `gcact`). The perceived rows use
+    their own tier.
 
   The outcome columns are intents achieved, wasted attempts, false abstention, faithfulness, and
   instances fully achieved. "missing" counts realised steps without a recorded rollout.
   Realise-all baselines (IG ×3, state ×2) use ORCA's labels with their own rollouts.
 - **B. IG-Sub success per grade G0–G4**, plus G4 abstention (QAP abstains; the baselines cannot).
-- **C. Official seen / unseen.** QAP (oracle goal), the planner as reference, IG ×3 and state ×2.
+- **C. Official seen / unseen.** QAP (oracle goal, per executor), the planner as reference, IG ×3
+  and state ×2.
+- **D. Executor choice.** Oracle-tier success per grade on the calibration scenes, for each
+  executor run with `SPLITS=calib`, next to the planner.
 
 ---
 
 ## Caveats to keep in mind when reading the table
 
-- **The learned executor is weak.** In Week 2, the AWR policy reached the oracle object in about
-  76% of trials but completed the task in only about 4%. Learned-executor success will be low
-  for every QAP row. The labelling comparison is carried by the planner-executor rows and by
-  macro-F1. The learned rows show the end-to-end pipeline, not the labeller.
+- **The learned executor decides parts B and C.** In Week 2, the AWR policy reached the oracle
+  object in about 76% of trials but completed the task in only about 4%. Part A's labelling
+  comparison does not depend on it (planner rows, macro-F1). Parts B and C do, because there QAP's
+  executor competes with the baselines' own policies. gcact is the attempt to close that gap; if
+  section D shows it near 0% as well, check the state ACT baseline (same architecture). If that
+  is also near 0%, the problem is the data or the action space, not the policy class.
+- **Planner rows are an oracle controller.** They show QAP's labels with a perfect executor and
+  must not be compared with the baselines' success, which comes from learned policies.
 - **Meshes are the simulator's.** FoundationPose fits the simulated object meshes to the real
   objects in the human clips. Objects whose real shape differs will get worse poses; the
   precision column of stage 8 shows the effect.
@@ -330,8 +364,8 @@ write `week4/baselines/<name>/{igsub,official}.json` in the same format.
 ```
 perception/{objects,meshes,clips,poses,tokens}/   perception/tokens_summary.json
 costs_perceived_{bank,play}/<task>/<grade>/s<seed>__<clip>.npz, summary.json
-labels_{val,test}.json        exec/{oracle,perceived_bank,perceived_play}.json
-baselines/qap_oracle/official.json
+labels_{val,test}.json        exec/{oracle,perceived_bank,perceived_play}[_gcact].json
+baselines/qap_oracle[_gcact]/official.json        (+ $QAP_DATA_ROOT/runs/gc_act/policy.pt)
 baselines/state_{act,dp}/{igsub,official}.json            (+ $QAP_DATA_ROOT/runs/state_{act,dp}/)
 baselines/ig_{act,dp,xskill}/{igsub.json,official/,raw/,te_cache/}   baselines/ig_configs/
 RESULTS.md, results.json
