@@ -422,7 +422,7 @@ def main() -> None:
               f"{tau_info[name]['finite_frac']:.2f} with a finite reach cost)")
         if not math.isfinite(taus[name]):
             print(f"  WARNING: tau[{name}] is infinite: too many feasible calibration scenes have no graph path "
-                  f"(raise --k / --dmax-q in STAGE=costs, or compare sap_direct)")
+                  f"(raise --k or loosen --dmax in STAGE=costs, see STAGE=sweep)")
 
     dino = {s: load_dino(s) for s in inst}
     p_drop = None

@@ -13,14 +13,16 @@ For a scene (task, grade, seed):
             contribute a goal node (a leak check).
   V         + play states of the scene, subsampled so that |V| <= --nmax.
 All-pairs pessimistic d_theta (mean + 1 std over the ensemble, in transitions) and the
-mean-only version; then distances among [s0, W, G] through the kNN graph (k, D_max) and
+mean-only version; then distances among [s0, W, G] through the kNN graph (k, D_max; default
+k = 30 and no cutoff, chosen on val by the Week 3 graph sweep: k = 10 with a 25% quantile cutoff
+connected only 26% of the feasible calibration scenes) and
 directly. Saved to $QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz:
 
   D_<mode>_<stat>   [n, n] with mode in {knn, direct}, stat in {pess, mean}
   n_w, n_g          node layout: 0 = s0, 1..n_w = W, n_w+1.. = G
   g_grade           grade of each goal node (for the xgoal variant)
 
-    python -m qap.multistep.costs --ckpt $QAP_DATA_ROOT/runs/tmd_iqe_k5/ckpt.pt [--k 10 --dmax auto] [--tag T]
+    python -m qap.multistep.costs --ckpt $QAP_DATA_ROOT/runs/tmd_iqe_k5/ckpt.pt [--k 30 --dmax inf] [--tag T]
 
 --tag T writes to week3/costs_<T>/ instead (graph sweep); evaluate reads the same folder with
 --costs-tag T (or QAP_COSTS_TAG). Per task, the log reports how many scenes have a graph path
@@ -151,8 +153,8 @@ def build_scene(ens, unit, device, task: str, grade: str, seed: int, scenes: Dic
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", type=Path, required=True)
-    ap.add_argument("--k", type=int, default=10)
-    ap.add_argument("--dmax", default="auto", help="'auto' (per-scene quantile --dmax-q) or a number of transitions")
+    ap.add_argument("--k", type=int, default=30)
+    ap.add_argument("--dmax", default="inf", help="'auto' (per-scene quantile --dmax-q) or a number of transitions")
     ap.add_argument("--dmax-q", type=float, default=0.25)
     ap.add_argument("--nmax", type=int, default=1200)
     ap.add_argument("--wmax", type=int, default=24)

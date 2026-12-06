@@ -521,7 +521,7 @@ anywhere in the queue. Times are estimates until we have run them.
 | 5 | DINOv2 features + VLM chooser | `STAGE=visual` | yes | 0, 4 | 78 min (measured, first run) |
 | 6 | evaluation + go/no-go | `STAGE=eval` | no¹ | 3, 4 (5 for the baselines) | < 1 min (measured) |
 | 6b | graph sweep (costs + eval per setting) | `STAGE=sweep` | yes | 2, 4, 5 | ~15 min |
-| 7 | goal head g_φ + segmentation | `STAGE=goalhead` | yes | Week 1 corpus | ~1 h |
+| 7 | goal head g_φ + segmentation | `STAGE=goalhead` | yes | Week 1 corpus | 9 min (measured); rerun with the saved checkpoint ~3 min |
 
 ¹ CPU work. The script still asks for a GPU because of the shared `#SBATCH` header; add
 `--gres=none` to `sbatch` if a GPU is hard to get.
@@ -611,8 +611,10 @@ For every scene, the graph has these nodes:
 Edges and outputs:
 
 - **Edges:** pessimistic d_θ (mean + 1 std over the 5 members, in transitions). Each node keeps
-  its 10 nearest out- and in-neighbours, and only edges shorter than D_max survive. D_max is the
-  25% quantile of the scene's distances (`--dmax auto`).
+  its 30 nearest out- and in-neighbours, with no distance cutoff (`--k 30 --dmax inf`). This
+  setting came from the graph sweep (6b): k = 10 with D_max at the 25% quantile, the first
+  default, connected only 26% of the feasible calibration scenes; k = 30 without a cutoff
+  connects 97%.
 - **Distances among [s0, W, G]:** graph shortest paths (`knn`) or d_θ itself (`direct`), each with
   the pessimistic and the mean-only price.
 - **Output:** `$QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz` (with `--tag T`:
@@ -735,7 +737,10 @@ grep -E "^===|graph paths|tau\[sap|primary family|GO \(" w3_sweep_<jobid>.out
 ```
 
 The first run (k = 10, D_max = 25% quantile) connected only 26% of the feasible calibration
-scenes, so τ was infinite and `sap` dropped almost every step. The sweep re-runs stage 3 and
+scenes, so τ was infinite and `sap` dropped almost every step. The first sweep chose k = 30 with
+no cutoff on val (97% connected, val macro-F1 0.929), which is now the stage 3 default; the
+default `SWEEP` re-checks the smaller settings (k = 10 at the 25% and 50% quantiles and without a
+cutoff, k = 20 without a cutoff) against it. The sweep re-runs stage 3 and
 stage 6 for each setting in `SWEEP` (default `k10_q050:10:q0.5 k10_inf:10:inf k30_inf:30:inf`,
 i.e. a looser cutoff, no cutoff, and no cutoff with 30 neighbours), each into its own
 `week3/costs_<tag>/` and `week3/eval_<tag>/`. It also re-runs stage 6 on the default graph, so
@@ -768,15 +773,49 @@ sbatch -J w3_goal1 --export=ALL,STAGE=goalhead,CONTEXTS=1 qap/scripts/week3.sbat
 
 - **Positives:** L1/L2 end states.
 - **Negatives:** start and mid states, and other tasks' end states.
-- **Threshold:** ε is the 95% quantile from training tasks.
-- **Output:** `week3/goalhead/goal_head_c<n>.json` with TPR, FPR and AUROC.
+- **Thresholds:** three rules are reported.
+  - ε: the 95% quantile from training tasks. Far too tight for unseen tasks (test TPR 0.29,
+    FPR 0.01), because training packs its own tasks closely.
+  - ε_calib: the conformal 90% quantile (`--q-cal`) of calibration-task distances, applied to
+    test. Far too loose (test TPR 1.00, FPR 0.33: every own start and mid state accepted).
+    Distances have a different scale for each task, so no single distance threshold works.
+  - ε_ratio: the same on distance ÷ task scale. The task scale is the median distance of the
+    task's L0 start states to its prototype; at deployment, the demonstration's first frame
+    gives it. It did not help (job 68960): test TPR 0.70 at FPR 0.23, pooled AUROC 0.94 → 0.79.
+    Task scales range from 0.004 to 1.19, and on the calibration tasks the L1/L2 end states lie
+    farther from the prototype than the L0 start states, so the calibrated ratio admits most start
+    states. Calibration rows for the calibration-set rules are in-sample.
+  - FPR is split into own start/mid states and other tasks' end states. No rule ever accepts
+    another task's end state on test: the code separates tasks; it does not reliably separate
+    "goal reached" from "not yet" within a task.
+- **What to report:** AUROC (0.943 test, 0.911 calibration) and the per-task table. No
+  threshold transfers to unseen tasks with 3 calibration tasks; report that as a limitation.
+  The test split has now been looked at three times for this head, so stop tuning
+  thresholds on it.
+- **Rerun without retraining:** the stage reuses `runs/goal_head_c<n>/ckpt.pt` if it exists
+  (`--eval-only`, a few minutes). Pass `RETRAIN=1` to train again.
+- **Output:** `week3/goalhead/goal_head_c<n>.json` with TPR and FPR for each rule, AUROC
+  (raw and scaled), per task and pooled.
 
 **Segmentation:**
 
-- **Boundaries:** at contact onsets and at peaks of the code change.
+- **Boundaries:** at contact onsets and at peaks of the code change (above median + k·MAD),
+  merged when closer than min_gap frames.
 - **Check:** against the IG sub-goal phases in `gt_desc/sim.json` ("(a) … (f)", phases where an
-  arm stays still are not counted). It reports segment count error, the onset-only count error
-  for comparison, and how often the success onset falls on a boundary.
+  arm stays still are not counted). It reports segment count error, within ±1, and how often the
+  success onset falls on a boundary, next to "chance": the share of all frames within tol of a
+  boundary (with many boundaries the success check passes trivially).
+- **Tuning:** window, k (k = ∞ means no code peaks), min_gap and onsets on/off are chosen on
+  the calibration tasks by count error, then reported on test next to the default
+  (w=5, k=3, min_gap=15), the best setting that uses code peaks, onsets alone, and a
+  constant-count baseline (n equal segments, n chosen on calibration). The constant baseline
+  shows how much of the count score a fixed prior gets; four of five test tasks have 4 phases.
+- **Results so far (job 68959):** the default over-segments (test error 3.96). The tuned setting
+  w=3, k=20, min_gap=45 gets test error 0.58 and within ±1 0.96, against 2.02 for the raw onset
+  count. Code peaks carry it: the same setting without onsets is almost as good. Boundary
+  positions are weaker: success-onset recall 0.66 against chance 0.44. The constant-count
+  baseline (6 equal segments, chosen on calibration) gets test error 2.00 and within ±1 0.00.
+  Even 4 segments, picked with hindsight, would score 0.80, still worse than the tuned 0.58.
 - **Output:** `week3/goalhead/segmentation_goal_head_c<n>.json`.
 
 ### What Week 3 does and does not show

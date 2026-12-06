@@ -44,7 +44,7 @@ CONTEXTS=${CONTEXTS:-3}          # goal head: number of IG levels used as contex
 SEEDS=${SEEDS:-24}               # step-bank seeds per (task, grade); halves split calib / val
 COSTS_TAG=${COSTS_TAG:-}         # eval: read week3/costs_<tag> (a sweep setting) instead of week3/costs
 # graph sweep settings, tag:k:dmax  (dmax = 'auto' with the default quantile 0.25, a quantile qX, or 'inf')
-SWEEP=${SWEEP:-"k10_q050:10:q0.5 k10_inf:10:inf k30_inf:30:inf"}
+SWEEP=${SWEEP:-"k10_q025:10:q0.25 k10_q050:10:q0.5 k10_inf:10:inf k20_inf:20:inf"}   # default costs = k30, no cutoff
 R=$QAP_DATA_ROOT/runs
 
 have_gpu() { [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != "NoDevFiles" ]]; }
@@ -70,7 +70,7 @@ case "$STAGE" in
   costs)      # 3.3: test-time graph and reach costs per scene with the Week 2 distance
     need_gpu
     [[ -f "$R/${DIST}_k5/ckpt.pt" ]] || { echo "missing $R/${DIST}_k5/ckpt.pt"; exit 1; }
-    python -m qap.multistep.costs --ckpt "$R/${DIST}_k5/ckpt.pt" --k 10 --dmax auto ;;
+    python -m qap.multistep.costs --ckpt "$R/${DIST}_k5/ckpt.pt" --k 30 --dmax inf ;;   # chosen by the graph sweep (6b)
   compose)    # 3.4: multi-step instances (calib / val / test), CPU, seconds
     python -m qap.multistep.compose --seeds "$SEEDS" ;;
   visual)     # 3.5: DINOv2 features (Drop-DTW) and the Qwen2.5-VL chooser
@@ -92,9 +92,11 @@ case "$STAGE" in
     done
     echo "=== val-only comparison"
     python -m qap.multistep.evaluate --compare ;;
-  goalhead)   # 3.7: goal head g_phi + segmentation check
+  goalhead)   # 3.7: goal head g_phi + segmentation check (reuses an existing checkpoint unless RETRAIN=1)
     need_gpu
-    python -m qap.intent.goal_head --contexts "$CONTEXTS"
+    GH_EVAL=""
+    if [[ -f "$R/goal_head_c${CONTEXTS}/ckpt.pt" && "${RETRAIN:-0}" != 1 ]]; then GH_EVAL=--eval-only; fi
+    python -m qap.intent.goal_head --contexts "$CONTEXTS" $GH_EVAL
     python -m qap.intent.segmentation --ckpt "$R/goal_head_c${CONTEXTS}/ckpt.pt" ;;
   *) echo "unknown STAGE=$STAGE"; exit 1 ;;
 esac

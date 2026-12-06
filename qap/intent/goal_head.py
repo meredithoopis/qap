@@ -16,13 +16,19 @@ L0-L1, 3 uses L0-L2: Theorem 7(i) predicts better goal codes with more contexts.
 Training excludes the calibration and test tasks of qap/data/splits.json; evaluation on
 those tasks:
     goal-set membership. Prototype c_T = mean code of L0 success end states of task T.
-    A state is in the estimated goal set if ||g(x) - c_T|| <= eps, eps = 95% quantile of the
-    same distance for held-in (training) tasks' L1/L2 end states.
+    A state is in the estimated goal set if ||g(x) - c_T|| <= eps. Two thresholds are reported:
+      eps       = 95% quantile of the same distance for held-in (training) tasks' L1/L2 end
+                  states (too tight for unseen tasks: training packs its own tasks closely);
+      eps_calib = conformal --q-cal quantile over the calibration tasks' L1/L2 end states,
+                  applied to the test tasks (calibration figures at eps_calib are in-sample);
+      eps_ratio = the same on distance / task scale, where the task scale is the median distance
+                  of the task's L0 start states to c_T (distances have a different scale per task;
+                  at deployment the demonstration's first frame gives the scale).
     positives: success end states of T at L1/L2 (unseen contexts)
     negatives: start and mid-episode states of T, and success end states of other tasks
     -> TPR, FPR at eps, AUROC.
 
-    python -m qap.intent.goal_head --contexts 3 [--steps 20000] [--device cuda]
+    python -m qap.intent.goal_head --contexts 3 [--steps 20000] [--q-cal 0.9] [--eval-only] [--device cuda]
 
 Output: $QAP_DATA_ROOT/runs/goal_head_c<n>/ckpt.pt and week3/goalhead/goal_head_c<n>.json
 """
@@ -255,54 +261,111 @@ def train(C: Dict, train_tasks: List[str], contexts: int, steps: int, batch: int
     return model.eval()
 
 
-def evaluate(model: GoalHead, C: Dict, train_tasks: List[str], eval_tasks: List[str], device, q: float = 0.95) -> Dict:
-    Z_end = encode(model, C["obj_end"], C["cat"], device)
-    Z_start = encode(model, C["obj_start"], C["cat"], device)
-    Z_mid = encode(model, C["obj_mid"], C["cat"], device)
+def conformal_quantile(d: np.ndarray, q: float) -> float:
+    """Finite-sample (split-conformal) q-quantile: the ceil((n+1) q)-th smallest value."""
+    d = np.sort(np.asarray(d, dtype=np.float64))
+    if not len(d):
+        return float("nan")
+    k = int(math.ceil((len(d) + 1) * q))
+    return float(d[min(k, len(d)) - 1])
 
-    def proto(t):
-        ix = np.nonzero((C["task"] == t) & (C["level"] == "L0"))[0]
-        return Z_end[ix].mean(0) if len(ix) else None
 
-    # eps from held-in tasks
-    d_in = []
-    for t in train_tasks:
-        c = proto(t)
+def encode_corpus(model: GoalHead, C: Dict, device) -> Dict[str, np.ndarray]:
+    return {k: encode(model, C[f"obj_{k}"], C["cat"], device) for k in ("end", "start", "mid")}
+
+
+def _proto(Z: Dict, C: Dict, t: str):
+    ix = np.nonzero((C["task"] == t) & (C["level"] == "L0"))[0]
+    return Z["end"][ix].mean(0) if len(ix) else None
+
+
+def task_scale(Z: Dict, C: Dict, t: str, c: np.ndarray) -> float:
+    """Median distance of task t's L0 start states to its prototype: how far 'same objects, goal
+    not reached' lies for this task. At deployment the demonstration's own first frame plays this role."""
+    ix = np.nonzero((C["task"] == t) & (C["level"] == "L0"))[0]
+    return float(np.median(np.linalg.norm(Z["start"][ix] - c, axis=1))) if len(ix) else float("nan")
+
+
+def own_end_dists(Z: Dict, C: Dict, tasks: List[str], ratio: bool = False) -> np.ndarray:
+    """Distances of L1/L2 success end states to their own task's L0 prototype
+    (divided by the task's scale if ratio)."""
+    out = []
+    for t in tasks:
+        c = _proto(Z, C, t)
         ix = np.nonzero((C["task"] == t) & (C["level"] != "L0"))[0]
         if c is not None and len(ix):
-            d_in.append(np.linalg.norm(Z_end[ix] - c, axis=1))
-    eps = float(np.quantile(np.concatenate(d_in), q)) if d_in else float("nan")
+            d = np.linalg.norm(Z["end"][ix] - c, axis=1)
+            out.append(d / max(task_scale(Z, C, t, c), 1e-9) if ratio else d)
+    return np.concatenate(out) if out else np.zeros(0)
 
-    per_task, ys, ss = {}, [], []
-    end_tasks = [t for t in eval_tasks if proto(t) is not None]
+
+def _rates(pos: np.ndarray, neg_own: np.ndarray, neg_other: np.ndarray, e: float) -> Dict:
+    neg = np.concatenate([neg_own, neg_other])
+
+    def mean(x):
+        return float((x <= e).mean()) if len(x) else float("nan")
+    return dict(tpr=mean(pos), fpr=mean(neg), fpr_own=mean(neg_own), fpr_other=mean(neg_other))
+
+
+def evaluate(model: GoalHead, C: Dict, train_tasks: List[str], eval_tasks: List[str], device,
+             q: float = 0.95, eps_cal: Optional[float] = None, eps_ratio: Optional[float] = None,
+             Z: Optional[Dict] = None) -> Dict:
+    """Goal-set membership on eval_tasks under three rules:
+      train: distance <= eps, the q-quantile of training tasks' distances (the original rule);
+      calib: distance <= eps_cal, set on the calibration tasks;
+      ratio: distance / task scale <= eps_ratio, set on the calibration tasks.
+    FPR is split into the task's own start / mid states (fpr_own) and other tasks' end states (fpr_other)."""
+    Z = Z if Z is not None else encode_corpus(model, C, device)
+    d_in = own_end_dists(Z, C, train_tasks)
+    eps = float(np.quantile(d_in, q)) if len(d_in) else float("nan")
+    rules = {"train": ("dist", eps)}
+    if eps_cal is not None and math.isfinite(eps_cal):
+        rules["calib"] = ("dist", float(eps_cal))
+    if eps_ratio is not None and math.isfinite(eps_ratio):
+        rules["ratio"] = ("ratio", float(eps_ratio))
+
+    per_task = {}
+    pool = {kind: dict(pos=[], own=[], other=[]) for kind in ("dist", "ratio")}
+    end_tasks = [t for t in eval_tasks if _proto(Z, C, t) is not None]
     for t in end_tasks:
-        c = proto(t)
+        c = _proto(Z, C, t)
+        sc = max(task_scale(Z, C, t, c), 1e-9)
         own = C["task"] == t
         pos = np.nonzero(own & (C["level"] != "L0"))[0]
-        neg_states = np.concatenate([Z_start[own], Z_mid[own]])
-        # success end states of other evaluation tasks
-        other = np.nonzero(np.isin(C["task"], end_tasks) & ~own)[0]
-        d_pos = np.linalg.norm(Z_end[pos] - c, axis=1)
-        d_neg = np.concatenate([np.linalg.norm(neg_states - c, axis=1), np.linalg.norm(Z_end[other] - c, axis=1)])
-        y =np.concatenate([np.ones(len(d_pos), bool), np.zeros(len(d_neg), bool)])
-        s = -np.concatenate([d_pos, d_neg])
-        per_task[t] = dict(n_pos=int(len(d_pos)), n_neg=int(len(d_neg)),
-                           tpr=float((d_pos <= eps).mean()) if len(d_pos) else float("nan"),
-                           fpr=float((d_neg <= eps).mean()) if len(d_neg) else float("nan"),
-                           auroc=roc_auc(y, s))
-        ys.append(y)
-        ss.append(s)
+        other = np.nonzero(np.isin(C["task"], end_tasks) & ~own)[0]      # success end states of other tasks
+        d = dict(pos=np.linalg.norm(Z["end"][pos] - c, axis=1),
+                 own=np.linalg.norm(np.concatenate([Z["start"][own], Z["mid"][own]]) - c, axis=1),
+                 other=np.linalg.norm(Z["end"][other] - c, axis=1))
+        sets = {"dist": d, "ratio": {k: v / sc for k, v in d.items()}}
+        y = np.concatenate([np.ones(len(d["pos"]), bool), np.zeros(len(d["own"]) + len(d["other"]), bool)])
+        r = dict(n_pos=int(len(d["pos"])), n_neg_own=int(len(d["own"])), n_neg_other=int(len(d["other"])),
+                 auroc=roc_auc(y, -np.concatenate([d["pos"], d["own"], d["other"]])), scale=float(sc),
+                 d_pos_median=float(np.median(d["pos"])) if len(d["pos"]) else float("nan"))
+        for name, (kind, e) in rules.items():
+            r[name] = _rates(sets[kind]["pos"], sets[kind]["own"], sets[kind]["other"], e)
+        per_task[t] = r
+        for kind in pool:
+            for k in ("pos", "own", "other"):
+                pool[kind][k].append(sets[kind][k])
     pooled = {}
-    if ys:
-        y, s = np.concatenate(ys), np.concatenate(ss)
-        pooled = dict(tpr=float(((-s) <= eps)[y].mean()), fpr=float(((-s) <= eps)[~y].mean()), auroc=roc_auc(y, s),
-                      n_pos=int(y.sum()), n_neg=int((~y).sum()))
+    if per_task:
+        P = {kind: {k: np.concatenate(v) for k, v in pk.items()} for kind, pk in pool.items()}
+        for kind in ("dist", "ratio"):
+            y = np.concatenate([np.ones(len(P[kind]["pos"]), bool),
+                                np.zeros(len(P[kind]["own"]) + len(P[kind]["other"]), bool)])
+            sc_ = -np.concatenate([P[kind]["pos"], P[kind]["own"], P[kind]["other"]])
+            pooled["auroc" if kind == "dist" else "auroc_ratio"] = roc_auc(y, sc_)
+        pooled.update(n_pos=int(len(P["dist"]["pos"])), n_neg_own=int(len(P["dist"]["own"])),
+                      n_neg_other=int(len(P["dist"]["other"])))
+        for name, (kind, e) in rules.items():
+            pooled[name] = _rates(P[kind]["pos"], P[kind]["own"], P[kind]["other"], e)
     # predicate accuracy on evaluation end states
     ix = np.nonzero(np.isin(C["task"], eval_tasks))[0]
     with torch.no_grad():
-        lg = model.pred(torch.as_tensor(Z_end[ix], device=device)).cpu().numpy()
+        lg = model.pred(torch.as_tensor(Z["end"][ix], device=device)).cpu().numpy()
     acc = ((lg > 0) == (C["ev_end"][ix] > 0.5)).mean(0) if len(ix) else np.zeros(len(PRED_IDX))
-    return dict(eps=eps, quantile=q, pooled=pooled, per_task=per_task,
+    return dict(eps=eps, eps_calib=rules.get("calib", (None, None))[1], eps_ratio=rules.get("ratio", (None, None))[1],
+                quantile=q, pooled=pooled, per_task=per_task,
                 predicate_acc={n: float(a) for n, a in zip(PRED_NAMES, acc)})
 
 
@@ -317,29 +380,63 @@ def main() -> None:
     ap.add_argument("--w-cov", type=float, default=1.0)
     ap.add_argument("--w-pred", type=float, default=5.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--q-cal", type=float, default=0.9,
+                    help="eps_calib = conformal q-quantile of calibration tasks' goal distances (target TPR)")
+    ap.add_argument("--eval-only", action="store_true", help="load runs/goal_head_c<n>/ckpt.pt instead of training")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
-    C = load_corpus(max_per_scene=args.max_per_scene)
+    C = load_corpus(max_per_scene=args.max_per_scene, verbose=not args.eval_only)
     sp = split_tasks()
     held = set(sp["test"]) | set(sp["calibration"])
     train_tasks = sorted(set(C["task"]) - held)
-    model = train(C, train_tasks, args.contexts, args.steps, args.batch, args.device, args.seed,
-                  args.w_inv, args.w_var, args.w_cov, args.w_pred)
     name = f"goal_head_c{args.contexts}"
     ck = runs_dir(name) / "ckpt.pt"
-    torch.save(dict(cfg=model.cfg, state_dict=model.state_dict(), args=vars(args), train_tasks=train_tasks), ck)
-    res = dict(contexts=args.contexts, train_tasks=len(train_tasks),
-               test=evaluate(model, C, train_tasks, sp["test"], args.device),
-               calibration=evaluate(model, C, train_tasks, sp["calibration"], args.device))
+    if args.eval_only:
+        if not ck.exists():
+            raise SystemExit(f"--eval-only: missing {ck}")
+        model = load_goal_head(ck, args.device)
+        print(f"loaded {ck}")
+    else:
+        model = train(C, train_tasks, args.contexts, args.steps, args.batch, args.device, args.seed,
+                      args.w_inv, args.w_var, args.w_cov, args.w_pred)
+        torch.save(dict(cfg=model.cfg, state_dict=model.state_dict(), args=vars(args), train_tasks=train_tasks), ck)
+    Z = encode_corpus(model, C, args.device)
+    # thresholds set on the calibration tasks (unseen at training, like the test tasks), then applied to test
+    d_cal = own_end_dists(Z, C, sp["calibration"])
+    eps_cal = conformal_quantile(d_cal, args.q_cal)
+    eps_ratio = conformal_quantile(own_end_dists(Z, C, sp["calibration"], ratio=True), args.q_cal)
+    kw = dict(eps_cal=eps_cal, eps_ratio=eps_ratio, Z=Z)
+    res = dict(contexts=args.contexts, train_tasks=len(train_tasks), q_cal=args.q_cal, n_cal_pos=int(len(d_cal)),
+               test=evaluate(model, C, train_tasks, sp["test"], args.device, **kw),
+               calibration=evaluate(model, C, train_tasks, sp["calibration"], args.device, **kw))
     out = sub("week3", "goalhead") / f"{name}.json"
     save_json(res, out)
+    print(f"thresholds: eps (training tasks, q=0.95) = {res['test']['eps']:.4f}   "
+          f"eps_calib = {eps_cal:.4f}   eps_ratio = {eps_ratio:.4f} x task scale   "
+          f"(calibration tasks, conformal q={args.q_cal}, n={len(d_cal)})")
+    print("  task scale = median distance of the task's L0 start states to its prototype")
+    rule_txt = {"train": "dist <= eps", "calib": "dist <= eps_calib", "ratio": "dist/scale <= eps_ratio"}
     for k in ("test", "calibration"):
         p = res[k]["pooled"]
-        if p:
-            print(f"{k:12s} eps={res[k]['eps']:.3f}  TPR {p['tpr']:.3f}  FPR {p['fpr']:.3f}  AUROC {p['auroc']:.3f}  "
-                  f"(pos {p['n_pos']}, neg {p['n_neg']})")
-    print(f"checkpoint {ck}\nresults {out}")
+        if not p:
+            continue
+        print(f"\n{k}  AUROC {p['auroc']:.3f} (distance), {p['auroc_ratio']:.3f} (scaled)   "
+              f"pos {p['n_pos']}, neg own start/mid {p['n_neg_own']}, neg other tasks' ends {p['n_neg_other']}"
+              + ("   [calibration-set rules are in-sample here]" if k == "calibration" else ""))
+        for name, txt in rule_txt.items():
+            if name in p:
+                m = p[name]
+                print(f"  {name:6s} {txt:24s} TPR {m['tpr']:.3f}  FPR {m['fpr']:.3f}  "
+                      f"(own start/mid {m['fpr_own']:.3f}, other tasks {m['fpr_other']:.3f})")
+    print("\nper test task (scaled rule):")
+    for t, r in res["test"]["per_task"].items():
+        m = r.get("ratio")
+        if m:
+            print(f"  {t:22s} AUROC {r['auroc']:.3f}  scale {r['scale']:.3f}  TPR {m['tpr']:.3f}  "
+                  f"FPR own {m['fpr_own']:.3f}  other {m['fpr_other']:.3f}")
+    print(f"checkpoint {ck}")
+    print(f"results {out}")
     if not math.isfinite(res["test"].get("eps", float("nan"))):
         print("WARNING: eps is undefined (no L1/L2 end states for training tasks)")
 
