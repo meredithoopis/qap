@@ -1,0 +1,20 @@
+{
+  "_help": [
+    "zed2i camera of the IG human clips. FILL IN fx, fy, cx, cy (pixels, at width x height) before STAGE=clips (week4.sbatch).",
+    "depth_scale: metres per unit of the decoded depth frame. 'python -m qap.perception.clips --check' prints",
+    "the zed2i_depth feature of meta/info.json and the value range of one decoded frame to help choose it.",
+    "T_world_cam: optional 4x4 camera-to-world pose (metres, OpenCV camera axes). null = use the simulated",
+    "zed2i extrinsic exported by STAGE=objects (assumes the real camera is placed like the simulated one).",
+    "A key 'human_H<N>' overrides 'default' for that dataset."
+  ],
+  "default": {
+    "fx": null,
+    "fy": null,
+    "cx": null,
+    "cy": null,
+    "width": 1280,
+    "height": 720,
+    "depth_scale": null,
+    "T_world_cam": null
+  }
+}

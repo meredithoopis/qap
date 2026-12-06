@@ -1,5 +1,8 @@
 # QAP — Weeks 1–3 run guide
 
+Week 4 (perceived intent, learned executor, baselines, main table) has its own guide:
+[WEEK4_RUN_GUIDE.md](WEEK4_RUN_GUIDE.md) (jobs: `qap/scripts/week4.sbatch`, code: `qap/perception/`, `qap/week4/`).
+
 This folder adds the Week 1–3 work from the execution plan, built on top of the
 Imitator Game (IG) repo. It does not change any IG file. Everything below is meant to run on
 the Linux GPU server, from the repository root.
@@ -20,7 +23,7 @@ qap/
   multistep/    IG-Sub multi-step: step bank, graph costs, composed instances, timing
                 perturbations, human clips, DINOv2 / VLM chooser, evaluation
   scripts/      Slurm jobs: shortcut.sbatch, collect.sbatch (Week 1), week2.sbatch (Week 2),
-                week3.sbatch (Week 3);
+                week3.sbatch (Week 3), week4.sbatch (Week 4, see WEEK4_RUN_GUIDE.md);
                 smoke_test.sh, check_dataset.py; week1.sh / week2.sh (non-Slurm launchers, unused here)
   data/         frozen deliverables (hypotheses.md now; inventory, frozen task list, splits after Week 1)
   tests/        CPU tests: distance heads, SAP on 2D grids

@@ -21,6 +21,8 @@ directly. Saved to $QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz:
   D_<mode>_<stat>   [n, n] with mode in {knn, direct}, stat in {pess, mean}
   n_w, n_g          node layout: 0 = s0, 1..n_w = W, n_w+1.. = G
   g_grade           grade of each goal node (for the xgoal variant)
+  nodes_<k>         robot / obj / events / cat of the core nodes (k in robot, obj, events, cat),
+                    the executor's subgoals in Week 4; files from before this key need --overwrite
 
     python -m qap.multistep.costs --ckpt $QAP_DATA_ROOT/runs/tmd_iqe_k5/ckpt.pt [--k 30 --dmax inf] [--tag T]
 
@@ -144,6 +146,9 @@ def build_scene(ens, unit, device, task: str, grade: str, seed: int, scenes: Dic
     dmax = default_dmax(pess, args.dmax_q) if args.dmax == "auto" else float(args.dmax)
     core = np.arange(n_core)
     out = dict(n_w=n_w, n_g=n_g, n_nodes=len(S["robot"]), dmax=dmax, g_grade=g_grade.astype("U2"))
+    # states of the core nodes [s0, W, G]: the learned executor (Week 4) uses the chosen w and g as subgoals
+    for k in KEYS:
+        out[f"nodes_{k}"] = S[k][:n_core]
     for stat, D in (("pess", pess), ("mean", mean)):
         out[f"D_direct_{stat}"] = compact_matrix(D, core, "direct").astype(np.float32)
         out[f"D_knn_{stat}"] = compact_matrix(D, core, "knn", k=args.k, d_max=dmax).astype(np.float32)
