@@ -26,52 +26,215 @@ START code, and from those the `--gmax` nearest to END (`qap/week4/perceived.py`
 
 ## 0. One-time setup (before the perception stages)
 
-The QAP chain (stages 1, 6–8) and the baselines (9–10) do not need any of this. Start them while
-you do the setup.
+The QAP chain with oracle intent (stages 1, 9–11) and the baselines (12–13) do not need any of
+this. Start them while you do the setup.
 
-### 0a. Masks for the human clips (IG maskgen, its own env)
+### Order and where each step runs
 
-The perception stages read the zed2i mask videos made by IG's maskgen (Grounded-SAM-2). Only the
-human datasets of the calibration and test tasks are needed. List them:
+Login-node steps only download or edit files. Everything that compiles CUDA code or uses a GPU
+is a job of `qap/scripts/setup_week4.sbatch`. Run the commands from the repository root unless a
+step says otherwise.
+
+| step | what | where | check |
+|---|---|---|---|
+| 0a-1 | find the GPU type and CUDA toolkits | login | `nvidia-smi` names the GPU, `ls -d /usr/local/cuda*` lists the toolkits |
+| 0a-2 | clone Grounded-SAM-2, download SAM 2.1 / GroundingDINO / BERT | login | 3 files exist (below) |
+| 0a-3 | build the maskgen env | `STAGE=maskgen_env` | log ends with `maskgen deps ok` |
+| 0a-4 | masks for the clips the instances use | `STAGE=maskgen` | `0 failed`, one jsonl per clip |
+| 0a-5 | copy datasets + add mask videos | `STAGE=maskpost` | one `global.json` per dataset |
+| 0a-6 | read the masks back through QAP | week4 `STAGE=clips_check` | `masks: ... True` with labels |
+| 0b | camera parameters | edit `cameras.json` | `clips_check` depth range, then `clips` |
+| 0c-1 | clone FoundationPose, download weights | login | 2 weight folders exist |
+| 0c-2 | build the FoundationPose env | `STAGE=fp_env` | log ends with `done fp_env` |
+| 0c-3 | smoke test | `STAGE=fp_check` | `FoundationPose ok: scorer and refiner weights loaded` |
+
+The maskgen chain (0a) and the FoundationPose chain (0c) are independent. With one running job
+per user, queue them one after another with `--dependency=afterok:<jobid>`.
+
+### 0a. Masks for the human clips (IG maskgen)
+
+The perception stages read zed2i mask videos made by IG's maskgen (Grounded-SAM-2). Only the
+episodes that the calib / val / test instances use need masks, not whole datasets.
+`STAGE=maskgen` writes that list itself (`python -m qap.perception.clips --list`).
+
+**0a-1. GPU and CUDA (login node).** IG ships two tested stacks: `4090` (PyTorch with CUDA 12.1;
+needs `/usr/local/cuda-12.1`) and `5090` (CUDA 13.0; needs `/usr/local/cuda-13.0`).
+
+```bash
+srun --gres=gpu:1 --pty nvidia-smi --query-gpu=name --format=csv,noheader   # GPU of a compute node
+ls -d /usr/local/cuda*
+uv --version || pip install --user uv
+```
+
+Pick `MG_GPU=4090` for Ada / Ampere cards (RTX 4090, A100, L40 …) and `MG_GPU=5090` for
+Blackwell. The toolkit for that stack must exist. If it lives somewhere else, pass
+`MG_CUDA=/path/to/cuda` in 0a-3: setup stops with an error when nvcc and PyTorch disagree.
+
+**0a-2. Grounded-SAM-2 and the models (login node, needs internet).** IG's scripts expect the
+checkout next to the repository (`../Grounded-SAM-2`). Elsewhere, export `GS2_ROOT` before
+submitting the setup jobs.
+
+```bash
+cd ..
+git clone https://github.com/IDEA-Research/Grounded-SAM-2.git
+cd Grounded-SAM-2/checkpoints && bash download_ckpts.sh && cd ..
+cd gdino_checkpoints && bash download_ckpts.sh && cd ..
+python3 -c "from huggingface_hub import snapshot_download as d; d('bert-base-uncased', local_dir='bert-base-uncased')"
+cd ../The-Imitator-Game        # back to the repository root (use your folder name)
+```
+
+Check that all three files exist:
+
+```bash
+ls -lh ../Grounded-SAM-2/checkpoints/sam2.1_hiera_large.pt \
+       ../Grounded-SAM-2/gdino_checkpoints/groundingdino_swint_ogc.pth \
+       ../Grounded-SAM-2/bert-base-uncased/config.json
+```
+
+Expect about 860 MB and about 660 MB for the two checkpoints. If `huggingface_hub` is missing,
+run the BERT line with `.venv/bin/python` instead.
+
+Also check that every needed human dataset has prompts in IG's object list. The list must be
+empty:
 
 ```bash
 source .venv/bin/activate && export PYTHONPATH=$PWD
-python -c "import json; from qap.common.tasks import human_id; sp=json.load(open('qap/data/splits.json'))['splits']; print(','.join(sorted({human_id(t) for t in sp['calibration']+sp['test']})))"
+python -c "
+import json; from qap.common.tasks import human_id
+sp = json.load(open('qap/data/splits.json'))['splits']
+obj = json.load(open('examples/baselines/lerobot_dataset/maskgen/object_list_all.json'))['human']
+hids = sorted({human_id(t) for t in sp['calibration'] + sp['test']})
+print('datasets:', hids); print('missing prompts:', [h for h in hids if h.replace('human_', '') not in obj])"
 ```
 
-Build the maskgen environment as described in `examples/baselines/lerobot_dataset/maskgen/README.md`
-(`use_pyproject.sh` + `setup_maskgen_env.sh`, with the SAM 2.1 and GroundingDINO checkpoints).
-Then run the two commands of `maskgen/MASK.md` with `--task-domain human --task-ids <the list>`.
-The first is `mask_gen_whole.py`, which writes to a maskgen root. The second is
-`postprocess_maskgen_whole_to_lerobot.py --save-label-map`, which writes a new LeRobot root.
-Write that output root to `demos/imitator_human_v1_mask/` (it contains `human_H<N>/`), or point
-`QAP_HUMAN_MASK_ROOT` at wherever it is. The prompts come from `maskgen/object_list_all.json`
-(`"human"` namespace). Stage 3 matches the same prompts to the simulator objects.
+**0a-3. Build the maskgen env (job).** It compiles GroundingDINO's CUDA extension, so it runs on
+a GPU node:
+
+```bash
+sbatch -J s4_mgenv --export=ALL,STAGE=maskgen_env,MG_GPU=4090 qap/scripts/setup_week4.sbatch
+```
+
+*Check:* the log `s4_mgenv_<jobid>.out` prints `torch … cuda 12.1` and `nvcc … release 12.1`,
+and ends with `maskgen deps ok` and `done maskgen_env`. Failure cases:
+- `nvcc CUDA version does not match`: wrong toolkit; pass `MG_CUDA`.
+- `torchcodec import failed`: FFmpeg shared libraries are missing. The error message shows the
+  conda command that installs them; then pass `MASKGEN_FFMPEG_LIB_DIR`.
+
+**0a-4. Generate the masks (job, GPU).**
+
+```bash
+sbatch -J s4_masks --export=ALL,STAGE=maskgen qap/scripts/setup_week4.sbatch
+```
+
+The job first writes `qap_runs/week4/perception/needed_clips.txt` and prints `N clips in M human
+datasets (…)`. It then runs Grounded-SAM-2 on the zed2i video of each clip (models are reloaded
+per clip, so allow roughly 1–2 min per clip).
+
+*Check:*
+- the log ends with `maskgen: N clips, 0 failed`;
+- `episode-camera jsonl files:` is at least N;
+- `grep -c FAILED s4_masks_<jobid>.out` prints 0.
+
+A rerun skips finished episodes, so resubmitting after a failure or kill only redoes what is
+missing. Spot-check one clip's labels: `head -3` of any
+`qap_runs/week4/maskgen_raw/human_H*/episode_*/observation.images.zed2i/episode_*.jsonl` should
+show the dataset's prompts as `label`.
+
+**0a-5. Build the masked datasets (job, CPU).**
+
+```bash
+sbatch -J s4_mpost --export=ALL,STAGE=maskpost --gres=none qap/scripts/setup_week4.sbatch
+```
+
+The job copies only the needed human datasets to `demos/imitator_human_v1_mask/` (or
+`$QAP_HUMAN_MASK_ROOT`) and adds a lossless `observation.images.zed2i_mask` video per episode.
+Episodes without masks get all-zero masks; no instance uses them. The source datasets are not
+modified.
+
+*Check:* the log's last lines list one `…/human_H<N>/meta/mask_labels/human_H<N>/observation.images.zed2i_mask/global.json`
+per dataset. Each file maps ids to the prompts:
+
+```bash
+cat demos/imitator_human_v1_mask/human_H*/meta/mask_labels/*/observation.images.zed2i_mask/global.json
+```
+
+**0a-6. Read them back through QAP.** This is week4 stage 4; it needs no camera values yet:
+
+```bash
+sbatch -J w4_check --export=ALL,STAGE=clips_check --gres=none qap/scripts/week4.sbatch
+```
+
+*Check:* the log shows `masks: observation.images.zed2i_mask in human_H<N>: True; labels {1: '…',
+2: '…'}`. `masks: NOT FOUND` means `QAP_HUMAN_MASK_ROOT` points to the wrong place.
 
 ### 0b. Camera parameters (`qap/perception/cameras.json`)
 
-Fill in `fx, fy, cx, cy` (pixels at 1280×720) and `depth_scale` (metres per decoded depth
-unit) under `"default"`. Add `"human_H<N>"` keys for datasets recorded with other settings.
-Leave `T_world_cam` as `null` to place the human camera where the simulated zed2i is; give a
-4×4 camera-to-world matrix if you know the real pose. Stage 4 (`clips_check`) prints the depth
-encoding and the decoded value range so you can choose `depth_scale`. A table surface should
-come out at about 0.6–1.0 m.
+Fill in `fx, fy, cx, cy` in pixels at 1280×720 under `"default"`. For a ZED 2i, they are in the
+camera's factory calibration file `SN<serial>.conf`, section `[LEFT_CAM_HD]` (HD = 1280×720). The
+ZED SDK downloads it to `/usr/local/zed/settings/`, or you can fetch it from
+`calib.stereolabs.com/?SN=<serial>`. Use the left camera, which the RGB stream comes from. Add
+`"human_H<N>"` keys only for datasets recorded with another camera or resolution. Leave
+`T_world_cam` as `null` unless you know the camera-to-world pose (4×4, metres, OpenCV axes).
+
+`depth_scale` (metres per decoded depth unit) comes from the `clips_check` log (0a-6). It prints
+the zed2i_depth feature and the min / median / max of one decoded frame. Pick the factor that
+puts the median, mostly the table and the scene, at about 0.6–1.0 m. Example: a 16-bit
+millimetre video decoded to [0, 1] gives a median near 0.012, and `depth_scale = 65.535` turns
+that into 0.8 m.
+
+*Check:* the JSON parses (`python -m json.tool qap/perception/cameras.json`), and `STAGE=clips`
+no longer stops with `fill in [...]` and writes one `clips/<hid>_ep<k>.npz` per clip.
 
 ### 0c. FoundationPose (conda env)
 
+**0c-1. Code and weights (login node).**
+
 ```bash
 git clone https://github.com/NVlabs/FoundationPose ~/FoundationPose
-cd ~/FoundationPose
-conda create -n foundationpose python=3.9 -y && conda activate foundationpose
-# follow its README "Env setup option 2: conda": eigen, requirements.txt, nvdiffrast, kaolin,
-# then: CMAKE_PREFIX_PATH=$CONDA_PREFIX/lib/python3.9/site-packages/pybind11/share/cmake/pybind11 bash build_all_conda.sh
-# weights: download the refiner (2023-10-28-18-33-37) and scorer (2024-01-11-20-02-45) folders
-# into ~/FoundationPose/weights/
 ```
 
-The `pose` stage uses `FP_ENV=foundationpose` and `FP_ROOT=$HOME/FoundationPose` by default. Pass
-other values with `--export=ALL,STAGE=pose,FP_ENV=...,FP_ROOT=...`. `fp_runner.py` imports only
-numpy, trimesh and FoundationPose's `estimater`, so the env needs nothing from this repository.
+The network weights are on Google Drive: in the FoundationPose README, follow "Download all
+network weights". Only two folders are needed, and they go to `~/FoundationPose/weights/`:
+`2023-10-28-18-33-37` (refiner) and `2024-01-11-20-02-45` (scorer). Download them in a browser
+and `scp -r` them to the server, or on the server run `pip install --user gdown` and then
+`gdown --folder <the Drive folder link>`.
+
+*Check:*
+```bash
+ls ~/FoundationPose/weights/2023-10-28-18-33-37 ~/FoundationPose/weights/2024-01-11-20-02-45
+```
+Each folder should hold a `model_best.pth` and a `config.yml`.
+
+Optional: the README's "Download demo data" (put it in `~/FoundationPose/demo_data/`) lets
+0c-3 also run FoundationPose's own demo.
+
+**0c-2. Build the env (job).** This follows the README's "Env setup option 2: conda (local)":
+`conda env create -f environment.yml`, PyTorch for CUDA 12.4, pytorch3d and nvdiffrast compiled
+with nvcc, `requirements.txt`, then `build_all_conda.sh`. Kaolin is not needed (model-based
+setup).
+
+```bash
+sbatch -J s4_fpenv --export=ALL,STAGE=fp_env,FP_CUDA=/usr/local/cuda-12.4 qap/scripts/setup_week4.sbatch
+```
+
+Set `FP_CUDA` to a CUDA 12.x toolkit from 0a-1, ideally 12.4 to match the PyTorch build. The job
+needs internet on the compute node (conda and pip). If compute nodes have none, run the same
+commands from the `fp_env)` block of the script on the login node, with `FORCE_CUDA=1`.
+
+*Check:* the log ends with `done fp_env`. Before that, `build_all_conda.sh` reports
+`[100%] Built target mycpp` (or similar), and nothing after it prints `ERROR:` from pip.
+
+**0c-3. Smoke test (job, GPU).**
+
+```bash
+sbatch -J s4_fpchk --export=ALL,STAGE=fp_check,FP_CUDA=/usr/local/cuda-12.4 qap/scripts/setup_week4.sbatch
+```
+
+*Check:* in order, the log prints `torch … available True`, `nvdiffrast CUDA rasteriser ok`, and
+`FoundationPose ok: scorer and refiner weights loaded`. With demo data, `run_demo.py` then
+tracks the mustard bottle and writes its visualisations under `debug/`. This is the same
+environment the `pose` stage uses (`FP_ENV=foundationpose`, `FP_ROOT=$HOME/FoundationPose`; pass
+other values with `--export=ALL,STAGE=pose,FP_ENV=…,FP_ROOT=…`).
 
 ---
 

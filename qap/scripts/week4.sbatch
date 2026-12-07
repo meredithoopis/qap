@@ -159,6 +159,7 @@ case "$STAGE" in
     need_gpu
     need "$FP_ROOT/weights" "(FoundationPose checkout with weights, see WEEK4_RUN_GUIDE.md)"
     deactivate
+    set +u                                  # conda's activation scripts read unset variables
     eval "$(conda shell.bash hook)"
     conda activate "$FP_ENV"
     cd "$FP_ROOT"

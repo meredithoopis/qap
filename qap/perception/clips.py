@@ -10,6 +10,7 @@ downscaled by --scale (K is scaled with it). Masks come from the IG maskgen outp
 ($QAP_HUMAN_MASK_ROOT/human_H<N>/, video key observation.images.zed2i_mask).
 -> week4/perception/clips/<hid>_ep<k>.npz
 
+    python -m qap.perception.clips --list F.txt   # '<hid> <episode>' per needed clip (maskgen input)
     python -m qap.perception.clips --check        # depth encoding + mask availability, prints only
     python -m qap.perception.clips [--frames 8 --scale 0.5]
 """
@@ -165,11 +166,23 @@ def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--list", type=str, default=None,
+                    help="write the needed clips as '<hid> <episode>' lines to this file and exit (for maskgen)")
     ap.add_argument("--frames", type=int, default=8)
     ap.add_argument("--scale", type=float, default=0.5)
     args = ap.parse_args()
     if args.check:
         check()
+        return
+    if args.list:
+        clips = needed_clips()
+        if not clips:
+            raise SystemExit("no instances: run Week 3 STAGE=compose first")
+        lines = sorted({f"{c['hid']} {c['ep']}" for c in clips.values()})
+        with open(args.list, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        hids = sorted({c["hid"] for c in clips.values()})
+        print(f"{len(lines)} clips in {len(hids)} human datasets ({','.join(hids)}) -> {args.list}")
         return
     clips = needed_clips()
     perc_dir("clips").mkdir(parents=True, exist_ok=True)
