@@ -4,7 +4,7 @@ For every (human dataset, episode) used by the multi-step instances: --frames ke
 uniformly over the clip (first and last frame included; timing perturbations change when a
 frame is shown, not what the end state is), each with
     rgb    colour of camera $QAP_HUMAN_CAM       [n, H, W, 3] uint8
-    depth  its depth in metres                  [n, H, W] float32 (decoded value x depth_scale)
+    depth  its depth in metres                  [n, H, W] float32 (IG hue encoding, 0 = invalid)
     mask   object ids of the task's object map  [n, H, W] uint8 (0 = none; i+1 = objects[i])
 downscaled by --scale (K is scaled with it). The camera is $QAP_HUMAN_CAM (default cam2, the
 top-down RealSense; zed2i has no depth in the released data). Masks: the first of
@@ -27,8 +27,8 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from qap.common.io import load_json
-from qap.perception.common import (CAMS, DEPTH_KEY, HUMAN_CAM, MASK_KEY, RGB_KEY, cam_keys, intrinsics,
-                                   mask_roots, needed_clips, perc_dir)
+from qap.perception.common import (CAMS, DEPTH_KEY, HUMAN_CAM, MASK_KEY, RGB_KEY, cam_keys, decode_hue_depth,
+                                   depth_metres, intrinsics, mask_roots, needed_clips, perc_dir)
 from qap.perception.objects import words
 
 
@@ -126,10 +126,14 @@ def _preview(ds, mds, cam: str, ep: int, t: float, labels: Dict[int, str], out) 
     rgb = np.clip(rgb * (255.0 if rgb.max() <= 1.0 + 1e-6 else 1.0), 0, 255).astype(np.uint8)
     panels = [rgb]
     if dk in feats:
-        d = read_key(ds, dk, ep, [t])[0][..., 0]
-        lo, hi = np.percentile(d, [2, 98])
+        d = decode_hue_depth(read_key(ds, dk, ep, [t])[0])
+        v = d[d > 0]
+        lo, hi = np.percentile(v, [2, 98]) if v.size else (0.0, 1.0)
         dn = np.clip((d - lo) / max(hi - lo, 1e-9) * 255.0, 0, 255).astype(np.uint8)
-        panels.append(cv2.applyColorMap(dn, cv2.COLORMAP_TURBO)[..., ::-1])
+        dc = cv2.applyColorMap(dn, cv2.COLORMAP_TURBO)[..., ::-1].copy()
+        dc[d <= 0] = 0
+        cv2.putText(dc, f"{lo:.2f}-{hi:.2f} m", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        panels.append(dc)
     if mds is not None:
         m = read_key(mds, mk, ep, [t])[0][..., 0]
         mid = np.rint(m * 255.0 if m.max() <= 1.0 + 1e-6 else m).astype(np.int64)
@@ -145,6 +149,33 @@ def _preview(ds, mds, cam: str, ep: int, t: float, labels: Dict[int, str], out) 
     h = 360
     panels = [cv2.resize(p, (int(round(p.shape[1] * h / p.shape[0])), h)) for p in panels]
     cv2.imwrite(str(out), np.concatenate(panels, axis=1)[..., ::-1])
+
+
+FX_CANDIDATES = (385.0, 610.0)   # RealSense colour at 640x480: D455-class (wide) vs D415/D435-class
+
+
+def _object_sizes(ds, mds, cam: str, ep: int, t: float, labels: Dict[int, str]) -> None:
+    """Pixel extent (major / minor axis, 2nd-98th percentile) and median depth of every mask in one
+    frame, with the metric size each candidate focal length implies: the focal length that gives
+    the objects their real size is the camera's."""
+    rk, dk, mk = cam_keys(cam)
+    z = decode_hue_depth(read_key(ds, dk, ep, [t])[0])
+    m = read_key(mds, mk, ep, [t])[0][..., 0]
+    mid = np.rint(m * 255.0 if m.max() <= 1.0 + 1e-6 else m).astype(np.int64)
+    for v in sorted(set(np.unique(mid).tolist()) - {0}):
+        ys, xs = np.nonzero(mid == v)
+        zz = z[ys, xs]
+        zz = zz[zz > 0]
+        if len(xs) < 50 or zz.size < 20:
+            continue
+        P = np.stack([xs, ys], 1).astype(np.float64)
+        P -= P.mean(0)
+        _, _, Vt = np.linalg.svd(P, full_matrices=False)
+        proj = P @ Vt.T
+        ext = np.percentile(proj, 98, axis=0) - np.percentile(proj, 2, axis=0)
+        Z = float(np.median(zz))
+        sizes = ", ".join(f"fx {f:.0f}: {ext[0] * Z / f * 100:.1f} x {ext[1] * Z / f * 100:.1f} cm" for f in FX_CANDIDATES)
+        print(f"    object {labels.get(v, v)!r}: {ext[0]:.0f} x {ext[1]:.0f} px at {Z:.3f} m -> {sizes}")
 
 
 def check(n_preview: int = 3) -> None:
@@ -170,14 +201,24 @@ def check(n_preview: int = 3) -> None:
         if dk in feats:
             print(f"  depth feature: {json.dumps(feats[dk], default=str)[:600]}")
             d = read_key(ds, dk, ep, _snap(ds, T, [0.0, T / 2]))
-            print(f"  decoded depth: shape {d.shape}, {_depth_stats(d)}, "
+            print(f"  decoded depth video: shape {d.shape}, {_depth_stats(d)}, "
                   f"channels equal: {bool(np.allclose(d[..., 0], d[..., -1]))}")
+            z = decode_hue_depth(d)
+            v = z[z > 0]
+            if v.size:
+                print(f"  metric depth (hue / 300 x 4 m): valid {v.size / z.size:.0%}, "
+                      f"p5 {np.percentile(v, 5):.3f} m, median {np.median(v):.3f} m, p95 {np.percentile(v, 95):.3f} m")
+            else:
+                print("  metric depth: no valid pixel (not IG's hue encoding?)")
         else:
             print("  depth: none")
         root = _mask_root_of(c["hid"], mk)
-        print(f"  masks: {mk} in {root / c['hid'] if root else 'NOT FOUND'}; labels {mask_labels(c['hid'], mk)}")
-    print("-> depth_scale = metres per decoded unit. Example: values in [0, 1] from a 16-bit video of "
-          "millimetres need depth_scale = 65.535; check against a known distance (table ~0.5-1.2 m).")
+        labels = mask_labels(c["hid"], mk)
+        print(f"  masks: {mk} in {root / c['hid'] if root else 'NOT FOUND'}; labels {labels}")
+        if root is not None and dk in feats:
+            _object_sizes(ds, _mask_dataset(c["hid"], mk), cam, ep, _snap(ds, T, [0.0])[0], labels)
+    print("-> depth: IG hue encoding over [0, 4] m (cameras.json depth_encoding / depth_range); "
+          "object sizes above: pick the fx that makes them real-sized.")
     out_dir = perc_dir("check")
     out_dir.mkdir(parents=True, exist_ok=True)
     seen = set()
@@ -210,7 +251,7 @@ def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
     ds, ep, T = human.clip(c["hid"], c["ep"])
     ts = _snap(ds, T, list(np.linspace(0.0, max(0.0, T - 1.0 / ds.fps), n)))
     rgb = read_key(ds, RGB_KEY, ep, ts)
-    depth = read_key(ds, DEPTH_KEY, ep, ts)[..., 0]
+    depth = depth_metres(c["hid"], read_key(ds, DEPTH_KEY, ep, ts))
     mds = _mask_dataset(c["hid"])
     if mds is None:
         return f"{name}: no {MASK_KEY} video under {[str(r) for r in mask_roots()]}"
@@ -220,13 +261,13 @@ def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
     mask = np.zeros(mid.shape, np.uint8)
     for m, o in l2o.items():
         mask[mid == m] = o + 1
-    K, dscale = intrinsics(c["hid"])
+    K, _ = intrinsics(c["hid"])
     K = K.copy()
     K[:2] *= scale
     rgb8 = np.clip(rgb * (255.0 if rgb.max() <= 1.0 + 1e-6 else 1.0), 0, 255).astype(np.uint8)
     np.savez_compressed(out,
                         rgb=np.stack([resize(f, scale) for f in rgb8]),
-                        depth=np.stack([resize(f, scale, nearest=True) for f in depth]).astype(np.float32) * dscale,
+                        depth=np.stack([resize(f, scale, nearest=True) for f in depth]).astype(np.float32),
                         mask=np.stack([resize(f, scale, nearest=True) for f in mask]),
                         t=np.asarray(ts, np.float32), K=K, T=np.float32(T),
                         objects=np.asarray(json.dumps(objects)), hid=np.asarray(c["hid"]), ep=np.int64(ep),

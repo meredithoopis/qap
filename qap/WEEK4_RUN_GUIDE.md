@@ -232,19 +232,22 @@ should sit on the objects. `labels {}` means the mask video exists but no label 
 
 ### 0b. Camera parameters (`qap/perception/cameras.json`)
 
-Fill in `fx, fy, cx, cy` (pixels at 640×480) and `depth_scale` in the section of the camera you
-use (`"cam2"` by default). IG publishes neither the RealSense model nor its intrinsics. Values
-depend on the model and on whether depth was aligned to colour, so decide them from the
-`clips_check` output (depth range, RGB/depth alignment in the previews) rather than guessing.
+**Depth needs no setting.** IG stores depth as a hue video: depth over [0, 4] m maps to hue 0–300°
+(`examples/baselines/lerobot_dataset/lerobot_human_dataset.py`, `decode_depth`). QAP decodes it the
+same way; `cameras.json` already says so (`depth_encoding "hue"`, `depth_range [0, 4]`,
+`depth_scale 1.0`). The `clips_check` log prints the decoded metric depth per camera
+(`metric depth …: median … m`), which should be a table distance, roughly 0.5–1.2 m.
+
+**Intrinsics.** Fill in `fx, fy, cx, cy` (pixels at 640×480) in the section of the camera you use
+(`"cam2"` by default). IG publishes neither the RealSense model nor its calibration, and the two
+usual families differ a lot at 640×480: fx ≈ 385 (D455-class, wide) or fx ≈ 610 (D415 / D435
+colour). `clips_check` settles it: for every masked object it prints the size that each candidate
+implies (`object 'hamburger': … px at … m -> fx 385: … cm, fx 610: … cm`). Take the fx that gives
+real-world sizes, fy = fx, cx = 320, cy = 240. A 3% error in fx moves an object 30 cm off the
+optical axis by about 1 cm.
+
 Add `"human_H<N>/cam2"` keys only for datasets recorded with another camera or resolution. Leave
 `T_world_cam` as `null` unless you know the camera-to-world pose (4×4, metres, OpenCV axes).
-
-`depth_scale` (metres per decoded depth unit) comes from the `clips_check` log (0a-6), which
-prints the depth feature and the per-channel min / median / max of two decoded frames. Pick the
-factor that puts the median, mostly the table and the scene, at a plausible camera distance
-(about 0.5–1.2 m). Example: a 16-bit millimetre video decoded to [0, 1] gives a median near
-0.012, and `depth_scale = 65.535` turns that into 0.8 m. If the channels are not equal, depth is
-packed across channels: do not guess a scale, send the line.
 
 To use another RealSense view, pass `QAP_HUMAN_CAM=cam1` (or `cam3`) to every week4 stage from
 `objects` on: `--export=ALL,STAGE=…,QAP_HUMAN_CAM=cam1`.

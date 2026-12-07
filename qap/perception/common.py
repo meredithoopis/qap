@@ -29,6 +29,28 @@ def cam_keys(cam: str) -> Tuple[str, str, str]:
 
 
 RGB_KEY, DEPTH_KEY, MASK_KEY = cam_keys(HUMAN_CAM)
+# IG stores depth as a hue video: d = (z - z0) / (z1 - z0) -> hue d * 300 deg, s = v = 1; invalid
+# pixels black. Human RealSense views use z in [0, 4] m (lerobot_human_dataset.decode_depth).
+DEPTH_RANGE = (0.0, 4.0)
+
+
+def decode_hue_depth(rgb: np.ndarray, zrange=DEPTH_RANGE, max_hue: float = 300.0,
+                     min_s: float = 0.1, min_v: float = 0.1) -> np.ndarray:
+    """Metric depth [..., H, W] (0 = invalid) from IG's hue-encoded depth frames [..., H, W, 3] in [0, 1]
+    (or uint8), as IG's lerobot_human_dataset.decode_depth."""
+    rgb = np.asarray(rgb, np.float32)
+    if rgb.max() > 1.0 + 1e-6:
+        rgb = rgb / 255.0
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    mx, mn, am = rgb.max(-1), rgb.min(-1), rgb.argmax(-1)
+    rng = mx - mn
+    with np.errstate(divide="ignore", invalid="ignore"):
+        h = np.where(am == 0, (g - b) / rng, np.where(am == 1, 2.0 + (b - r) / rng, 4.0 + (r - g) / rng)) * 60.0
+        s = np.where(mx > 0, rng / mx, 0.0)
+    h = np.where(h < 0, h + 360.0, h)
+    ok = (rng > 0) & (s >= min_s) & (mx >= min_v) & (h <= max_hue)
+    z = h / max_hue * (zrange[1] - zrange[0]) + zrange[0]
+    return np.where(ok, z, 0.0).astype(np.float32)
 
 
 def perc_dir(*parts: str) -> Path:
@@ -58,15 +80,24 @@ def camera(hid: str, cam: str = HUMAN_CAM) -> Dict:
     return c
 
 
+def depth_metres(hid: str, raw: np.ndarray) -> np.ndarray:
+    """Decoded depth video frames [k, H, W, C] -> metres [k, H, W] (0 = invalid), per cameras.json:
+    depth_encoding 'hue' (IG, default) with depth_range, or 'gray' (channel 0 x depth_scale)."""
+    c = camera(hid)
+    if c.get("depth_encoding", "hue") == "hue":
+        return decode_hue_depth(raw, tuple(c.get("depth_range") or DEPTH_RANGE)) * float(c.get("depth_scale") or 1.0)
+    return raw[..., 0].astype(np.float32) * float(c["depth_scale"])
+
+
 def intrinsics(hid: str) -> Tuple[np.ndarray, float]:
     """(K [3, 3], depth_scale). Raises if cameras.json is not filled in."""
     c = camera(hid)
-    missing = [k for k in ("fx", "fy", "cx", "cy", "depth_scale") if c.get(k) is None]
+    missing = [k for k in ("fx", "fy", "cx", "cy") if c.get(k) is None]
     if missing:
         raise SystemExit(f"{CAMERAS_FILE}: fill in {missing} under \"{HUMAN_CAM}\" (or \"{hid}/{HUMAN_CAM}\") "
                          f"before running perception (QAP_HUMAN_CAM={HUMAN_CAM})")
     K = np.array([[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]], np.float64)
-    return K, float(c["depth_scale"])
+    return K, float(c.get("depth_scale") or 1.0)
 
 
 def clip_name(hid: str, ep: int) -> str:
