@@ -3,15 +3,17 @@
 For every (human dataset, episode) used by the multi-step instances: --frames key frames spread
 uniformly over the clip (first and last frame included; timing perturbations change when a
 frame is shown, not what the end state is), each with
-    rgb    zed2i colour                         [n, H, W, 3] uint8
-    depth  zed2i depth in metres                [n, H, W] float32 (decoded value x depth_scale)
+    rgb    colour of camera $QAP_HUMAN_CAM       [n, H, W, 3] uint8
+    depth  its depth in metres                  [n, H, W] float32 (decoded value x depth_scale)
     mask   object ids of the task's object map  [n, H, W] uint8 (0 = none; i+1 = objects[i])
-downscaled by --scale (K is scaled with it). Masks come from the IG maskgen output
-($QAP_HUMAN_MASK_ROOT/human_H<N>/, video key observation.images.zed2i_mask).
+downscaled by --scale (K is scaled with it). The camera is $QAP_HUMAN_CAM (default cam2, the
+top-down RealSense; zed2i has no depth in the released data). Masks: the first of
+$QAP_HUMAN_MASK_ROOT/human_H<N>/ (IG maskgen output) and $QAP_HUMAN_ROOT/human_H<N>/ (the released
+data) whose info.json has observation.images.<cam>_mask.
 -> week4/perception/clips/<hid>_ep<k>.npz
 
     python -m qap.perception.clips --list F.txt   # '<hid> <episode>' per needed clip (maskgen input)
-    python -m qap.perception.clips --check        # depth encoding + mask availability, prints only
+    python -m qap.perception.clips --check        # every camera: depth encoding, masks, previews
     python -m qap.perception.clips [--frames 8 --scale 0.5]
 """
 
@@ -25,20 +27,30 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from qap.common.io import load_json
-from qap.perception.common import (DEPTH_KEY, MASK_KEY, RGB_KEY, intrinsics, mask_root, needed_clips, perc_dir)
+from qap.perception.common import (CAMS, DEPTH_KEY, HUMAN_CAM, MASK_KEY, RGB_KEY, cam_keys, intrinsics,
+                                   mask_roots, needed_clips, perc_dir)
 from qap.perception.objects import words
 
 
+def _mask_root_of(hid: str, key: str = MASK_KEY):
+    """First root whose copy of `hid` has the mask video `key`, else None."""
+    for root in mask_roots():
+        info = root / hid / "meta" / "info.json"
+        if info.exists() and key in json.load(open(info, encoding="utf-8")).get("features", {}):
+            return root
+    return None
+
+
 @lru_cache(maxsize=None)
-def _mask_dataset(hid: str):
+def _mask_dataset(hid: str, key: str = MASK_KEY):
     import sys
 
     from qap.common.paths import REPO_ROOT
     sys.path.insert(0, str(REPO_ROOT))
     from examples.baselines.lerobot_dataset.lerobot_dataset import LeRobotDataset
 
-    root = mask_root()
-    if root is None or not (root / hid).exists():
+    root = _mask_root_of(hid, key)
+    if root is None:
         return None
     return LeRobotDataset(repo_id=hid, root=root / hid, video_backend="pyav", tolerance_s=1e-3)
 
@@ -60,11 +72,11 @@ def read_key(ds, key: str, ep: int, ts: List[float]) -> np.ndarray:
     return x.astype(np.float32)
 
 
-def mask_labels(hid: str) -> Dict[int, str]:
-    root = mask_root()
+def mask_labels(hid: str, key: str = MASK_KEY) -> Dict[int, str]:
+    root = _mask_root_of(hid, key)
     if root is None:
         return {}
-    for p in (root / hid / "meta" / "mask_labels").glob(f"*/{MASK_KEY}/global.json"):
+    for p in (root / hid / "meta" / "mask_labels").glob(f"*/{key}/global.json"):
         return {int(k): str(v) for k, v in json.load(open(p, encoding="utf-8")).items()}
     return {}
 
@@ -95,34 +107,94 @@ def resize(img: np.ndarray, scale: float, nearest: bool = False) -> np.ndarray:
                       interpolation=cv2.INTER_NEAREST if nearest else cv2.INTER_AREA)
 
 
-def check() -> None:
+def _depth_stats(d: np.ndarray) -> str:
+    """Per-channel min / median / max of decoded depth frames [k, H, W, C]."""
+    chans = []
+    for i in range(d.shape[-1]):
+        x = d[..., i]
+        chans.append(f"ch{i} min {x.min():.5f} median {np.median(x):.5f} max {x.max():.5f}")
+    return "; ".join(chans)
+
+
+def _preview(ds, mds, cam: str, ep: int, t: float, labels: Dict[int, str], out) -> None:
+    """RGB | depth (colour-mapped, 2-98th percentile) | mask overlay of one frame, as a PNG."""
+    import cv2
+
+    rk, dk, mk = cam_keys(cam)
+    feats = ds.meta.info.get("features", {})
+    rgb = read_key(ds, rk, ep, [t])[0]
+    rgb = np.clip(rgb * (255.0 if rgb.max() <= 1.0 + 1e-6 else 1.0), 0, 255).astype(np.uint8)
+    panels = [rgb]
+    if dk in feats:
+        d = read_key(ds, dk, ep, [t])[0][..., 0]
+        lo, hi = np.percentile(d, [2, 98])
+        dn = np.clip((d - lo) / max(hi - lo, 1e-9) * 255.0, 0, 255).astype(np.uint8)
+        panels.append(cv2.applyColorMap(dn, cv2.COLORMAP_TURBO)[..., ::-1])
+    if mds is not None:
+        m = read_key(mds, mk, ep, [t])[0][..., 0]
+        mid = np.rint(m * 255.0 if m.max() <= 1.0 + 1e-6 else m).astype(np.int64)
+        ov = rgb.copy()
+        rng = np.random.default_rng(0)
+        for v in sorted(set(np.unique(mid).tolist()) - {0}):
+            col = rng.integers(64, 256, 3)
+            ov[mid == v] = (0.45 * ov[mid == v] + 0.55 * col).astype(np.uint8)
+            ys, xs = np.nonzero(mid == v)
+            cv2.putText(ov, str(labels.get(v, v)), (int(xs.mean()), int(ys.mean())),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        panels.append(ov)
+    h = 360
+    panels = [cv2.resize(p, (int(round(p.shape[1] * h / p.shape[0])), h)) for p in panels]
+    cv2.imwrite(str(out), np.concatenate(panels, axis=1)[..., ::-1])
+
+
+def check(n_preview: int = 3) -> None:
+    """Every human camera of the first needed clip: features, decoded depth range, masks and label
+    maps. Writes previews (RGB | depth | masks) of one clip from up to n_preview datasets."""
     from qap.multistep import human
 
     clips = needed_clips()
     if not clips:
         raise SystemExit("no instances: run Week 3 STAGE=compose first")
-    name, c = next(iter(sorted(clips.items())))
+    items = sorted(clips.items())
+    name, c = items[0]
     ds, ep, T = human.clip(c["hid"], c["ep"])
     feats = ds.meta.info.get("features", {})
-    print(f"{len(clips)} clips needed; checking {name} (T = {T:.1f} s, fps {ds.fps})")
-    for k in (RGB_KEY, DEPTH_KEY):
-        print(f"  {k}: {json.dumps(feats.get(k), default=str)[:600]}")
-    if DEPTH_KEY in feats:
-        d = read_key(ds, DEPTH_KEY, ep, _snap(ds, T, [0.0, T / 2]))
-        print(f"  decoded depth: shape {d.shape}, dtype {d.dtype}, min {d.min():.5f}, max {d.max():.5f}, "
-              f"median {np.median(d):.5f}, channels equal: {bool(np.allclose(d[..., 0], d[..., -1]))}")
-        print("  -> depth_scale = metres per decoded unit. Example: values in [0, 1] from a 16-bit video of "
-              "millimetres need depth_scale = 65.535; check against a known distance (table ~0.6-1.0 m).")
-    else:
-        print(f"  WARNING: {DEPTH_KEY} not in this dataset")
-    root = mask_root()
-    print(f"QAP_HUMAN_MASK_ROOT = {root}")
-    mds = _mask_dataset(c["hid"])
-    if mds is None:
-        print("  masks: NOT FOUND (run IG maskgen for the human tasks, see WEEK4_RUN_GUIDE.md)")
-    else:
-        print(f"  masks: {MASK_KEY} in {c['hid']}: {MASK_KEY in mds.meta.info.get('features', {})}; "
-              f"labels {mask_labels(c['hid'])}")
+    print(f"{len(clips)} clips needed; checking {name} (T = {T:.1f} s, fps {ds.fps}); "
+          f"perception camera QAP_HUMAN_CAM = {HUMAN_CAM}")
+    print(f"mask roots, in order: {[str(r) for r in mask_roots()]}")
+    for cam in CAMS:
+        rk, dk, mk = cam_keys(cam)
+        print(f"[{cam}]")
+        f = feats.get(rk) or {}
+        print(f"  rgb: shape {f.get('shape')}, info {json.dumps(f.get('info'), default=str)[:300]}")
+        if dk in feats:
+            print(f"  depth feature: {json.dumps(feats[dk], default=str)[:600]}")
+            d = read_key(ds, dk, ep, _snap(ds, T, [0.0, T / 2]))
+            print(f"  decoded depth: shape {d.shape}, {_depth_stats(d)}, "
+                  f"channels equal: {bool(np.allclose(d[..., 0], d[..., -1]))}")
+        else:
+            print("  depth: none")
+        root = _mask_root_of(c["hid"], mk)
+        print(f"  masks: {mk} in {root / c['hid'] if root else 'NOT FOUND'}; labels {mask_labels(c['hid'], mk)}")
+    print("-> depth_scale = metres per decoded unit. Example: values in [0, 1] from a 16-bit video of "
+          "millimetres need depth_scale = 65.535; check against a known distance (table ~0.5-1.2 m).")
+    out_dir = perc_dir("check")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seen = set()
+    for name, c in items:
+        if c["hid"] in seen or len(seen) >= n_preview:
+            continue
+        seen.add(c["hid"])
+        ds, ep, T = human.clip(c["hid"], c["ep"])
+        t = _snap(ds, T, [T / 2])[0]
+        for cam in CAMS:
+            mk = cam_keys(cam)[2]
+            out = out_dir / f"{name}_{cam}.png"
+            try:
+                _preview(ds, _mask_dataset(c["hid"], mk), cam, ep, t, mask_labels(c["hid"], mk), out)
+                print(f"preview -> {out}")
+            except Exception as e:
+                print(f"preview {name} {cam}: FAILED {type(e).__name__}: {e}")
 
 
 def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
@@ -141,7 +213,7 @@ def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
     depth = read_key(ds, DEPTH_KEY, ep, ts)[..., 0]
     mds = _mask_dataset(c["hid"])
     if mds is None:
-        return f"{name}: no mask dataset under $QAP_HUMAN_MASK_ROOT"
+        return f"{name}: no {MASK_KEY} video under {[str(r) for r in mask_roots()]}"
     mraw = read_key(mds, MASK_KEY, ep, ts)[..., 0]
     mid = np.rint(mraw * 255.0 if mraw.max() <= 1.0 + 1e-6 else mraw).astype(np.int64)
     l2o = label_to_object(mask_labels(c["hid"]), objects)

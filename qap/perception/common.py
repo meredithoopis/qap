@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -13,9 +13,22 @@ from qap.common.io import load_json
 from qap.common.paths import sub
 
 CAMERAS_FILE = Path(__file__).with_name("cameras.json")
-RGB_KEY = "observation.images.zed2i"
-DEPTH_KEY = "observation.images.zed2i_depth"
-MASK_KEY = "observation.images.zed2i_mask"
+# Human rig (IG paper): cam1 / cam2 / cam3 are RealSense RGB-D views (left-frontal, top-down,
+# right-frontal; 640x480 with *_depth videos), zed2i is the ego-centric RGB-only view (1280x720,
+# no depth in the released data). FoundationPose needs depth, so perception uses a RealSense view.
+CAMS = ("cam1", "cam2", "cam3", "zed2i")
+HUMAN_CAM = os.environ.get("QAP_HUMAN_CAM", "cam2")
+if HUMAN_CAM not in CAMS:
+    raise SystemExit(f"QAP_HUMAN_CAM={HUMAN_CAM!r}: use one of {CAMS}")
+
+
+def cam_keys(cam: str) -> Tuple[str, str, str]:
+    """(rgb, depth, mask) LeRobot video keys of a human camera."""
+    k = f"observation.images.{cam}"
+    return k, f"{k}_depth", f"{k}_mask"
+
+
+RGB_KEY, DEPTH_KEY, MASK_KEY = cam_keys(HUMAN_CAM)
 
 
 def perc_dir(*parts: str) -> Path:
@@ -28,11 +41,21 @@ def mask_root() -> Optional[Path]:
     return Path(p) if p else None
 
 
-def camera(hid: str) -> Dict:
+def mask_roots() -> List[Path]:
+    """Where to look for mask videos, in order: the maskgen output, then the human datasets
+    themselves (the released IG data already carries *_mask videos for every camera)."""
+    from qap.multistep.human import human_root
+
+    roots = [r for r in (mask_root(), human_root()) if r is not None]
+    return list(dict.fromkeys(roots))
+
+
+def camera(hid: str, cam: str = HUMAN_CAM) -> Dict:
+    """Parameters of one human camera: cameras.json section `cam`, overridden by '<hid>/<cam>'."""
     cfg = json.load(open(CAMERAS_FILE, encoding="utf-8"))
-    cam = dict(cfg.get("default", {}))
-    cam.update(cfg.get(hid, {}))
-    return cam
+    c = dict(cfg.get(cam, {}))
+    c.update(cfg.get(f"{hid}/{cam}", {}))
+    return c
 
 
 def intrinsics(hid: str) -> Tuple[np.ndarray, float]:
@@ -40,7 +63,8 @@ def intrinsics(hid: str) -> Tuple[np.ndarray, float]:
     c = camera(hid)
     missing = [k for k in ("fx", "fy", "cx", "cy", "depth_scale") if c.get(k) is None]
     if missing:
-        raise SystemExit(f"{CAMERAS_FILE}: fill in {missing} for {hid} (or 'default') before running perception")
+        raise SystemExit(f"{CAMERAS_FILE}: fill in {missing} under \"{HUMAN_CAM}\" (or \"{hid}/{HUMAN_CAM}\") "
+                         f"before running perception (QAP_HUMAN_CAM={HUMAN_CAM})")
     K = np.array([[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]], np.float64)
     return K, float(c["depth_scale"])
 

@@ -57,6 +57,7 @@ export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1
 export QAP_TRIAL_TIMEOUT=${QAP_TRIAL_TIMEOUT:-120}
 export QAP_HUMAN_ROOT=${QAP_HUMAN_ROOT:-$PWD/demos/imitator_human_v1}
 export QAP_HUMAN_MASK_ROOT=${QAP_HUMAN_MASK_ROOT:-$PWD/demos/imitator_human_v1_mask}   # IG maskgen output
+export QAP_HUMAN_CAM=${QAP_HUMAN_CAM:-cam2}   # human camera for perception: cam1|cam2|cam3 (RealSense RGB-D); zed2i has no depth
 STAGE=${STAGE:?pass --export=ALL,STAGE=<stage> (see the header)}
 PROCS=${PROCS:-$(( ${SLURM_CPUS_PER_TASK:-16} - 1 ))}
 DIST=${DIST:-tmd_iqe}                          # Week 2 distance

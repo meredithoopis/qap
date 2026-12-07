@@ -7,9 +7,10 @@ For every calibration and test task:
     (-> week4/perception/meshes/<task>/<slot>.obj; visual mesh, else collision mesh);
   * matches the human clip's mask prompts (maskgen object_list_all.json, "human" namespace) to
     slots by shared words; unmatched prompts are kept with slot = null;
-  * stores the simulated zed2i camera (intrinsics and camera-to-world pose, OpenCV axes): the
-    human camera is assumed to sit where the simulated one does unless cameras.json gives
-    T_world_cam.
+  * stores every simulated camera (cam1-3 and zed2i: intrinsics and camera-to-world pose, OpenCV
+    axes; the env is built with hi_res=True, otherwise only a 224x224 zed2i exists). The human
+    camera $QAP_HUMAN_CAM is assumed to sit where the simulated camera of the same name does,
+    unless cameras.json gives T_world_cam.
 -> week4/perception/objects/<task>.json   (REVIEW IT: fix "slot" where the match is wrong)
 
     python -m qap.perception.objects [--tasks ...]
@@ -29,7 +30,7 @@ import numpy as np
 from qap.common.io import load_json, save_json
 from qap.common.paths import FROZEN_DIR, REPO_ROOT
 from qap.common.tasks import human_id
-from qap.perception.common import perc_dir
+from qap.perception.common import HUMAN_CAM, perc_dir
 
 OBJECT_LIST = REPO_ROOT / "examples" / "baselines" / "lerobot_dataset" / "maskgen" / "object_list_all.json"
 _STOP = {"the", "a", "an", "of", "and", "with", "small", "big", "large", "little", "two", "three"}
@@ -74,7 +75,7 @@ def export_task(task: str) -> Dict:
 
     res = dict(task=task)
     try:
-        env, _, spec = make_graded_env(task, "G0", obs_mode="rgb")
+        env, _, spec = make_graded_env(task, "G0", obs_mode="rgb", env_kwargs=dict(hi_res=True))
         rec = StateRecorder(env, task=task, level=str(spec["level"]))
         rec.reset(seed=SEED0)
         mdir = perc_dir("meshes", task)
@@ -99,22 +100,26 @@ def export_task(task: str) -> Dict:
             slots.append(dict(name=s.name, category=s.category, kind=s.kind, is_static=bool(s.is_static),
                               half_extents=[float(v) for v in s.half_extents], mesh=str(path) if path else None,
                               mesh_source=src))
-        cam = {}
+        cams = {}
         try:
             sensors = rec.unwrapped.scene.sensors
-            name = "zed2i" if "zed2i" in sensors else next(iter(sensors))
-            prm = sensors[name].get_params()
-            E = np.asarray(prm["extrinsic_cv"].cpu().numpy() if hasattr(prm["extrinsic_cv"], "cpu") else prm["extrinsic_cv"])
-            E = E.reshape(-1, 3, 4)[0]
-            T_cam_world = np.eye(4)
-            T_cam_world[:3] = E
-            Ki = prm["intrinsic_cv"]
-            Ki = np.asarray(Ki.cpu().numpy() if hasattr(Ki, "cpu") else Ki).reshape(-1, 3, 3)[0]
-            cam = dict(name=name, T_world_cam=np.linalg.inv(T_cam_world).tolist(), K_sim=Ki.tolist())
+            for name in sensors:
+                try:
+                    prm = sensors[name].get_params()
+                    E = prm["extrinsic_cv"]
+                    E = np.asarray(E.cpu().numpy() if hasattr(E, "cpu") else E).reshape(-1, 3, 4)[0]
+                    T_cam_world = np.eye(4)
+                    T_cam_world[:3] = E
+                    Ki = prm["intrinsic_cv"]
+                    Ki = np.asarray(Ki.cpu().numpy() if hasattr(Ki, "cpu") else Ki).reshape(-1, 3, 3)[0]
+                    cams[name] = dict(name=name, T_world_cam=np.linalg.inv(T_cam_world).tolist(), K_sim=Ki.tolist())
+                except Exception as e:
+                    cams[name] = dict(name=name, error=f"{type(e).__name__}: {e}")
         except Exception as e:
-            cam = dict(error=f"{type(e).__name__}: {e}")
+            cams = dict(error=f"{type(e).__name__}: {e}")
+        cam = cams.get(HUMAN_CAM) or dict(error=f"no simulated {HUMAN_CAM}: {cams.get('error', sorted(cams))}")
         prompts = human_prompts(task)
-        res.update(hid=human_id(task), slots=slots, objects=match(prompts, slots), sim_camera=cam,
+        res.update(hid=human_id(task), slots=slots, objects=match(prompts, slots), sim_camera=cam, sim_cameras=cams,
                    rest_z={s.name: float(s.rest_z) for s in rec.ex.slots})
         env.close()
     except Exception:

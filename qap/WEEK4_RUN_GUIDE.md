@@ -40,10 +40,10 @@ step says otherwise.
 | 0a-1 | find the GPU type and CUDA toolkits | login | `nvidia-smi` names the GPU, `ls -d /usr/local/cuda*` lists the toolkits |
 | 0a-2 | clone Grounded-SAM-2, download SAM 2.1 / GroundingDINO / BERT | login | 3 files exist (below) |
 | 0a-3 | build the maskgen env | `STAGE=maskgen_env` | log ends with `maskgen deps ok` |
-| 0a-4 | masks for the clips the instances use | `STAGE=maskgen` | `0 failed`, one jsonl per clip |
+| 0a-4 | masks for the clips the instances use | `STAGE=maskgen` | `decoder ok`, `0 failed`, one jsonl per clip |
 | 0a-5 | copy datasets + add mask videos | `STAGE=maskpost` | one `global.json` per dataset |
 | 0a-6 | read the masks back through QAP | week4 `STAGE=clips_check` | `masks: ... True` with labels |
-| 0b | camera parameters | edit `cameras.json` | `clips_check` depth range, then `clips` |
+| 0b | camera parameters | edit `cameras.json` (section `cam2`) | `clips_check` depth range, then `clips` |
 | 0c-1 | clone FoundationPose, download weights | login | 2 weight folders exist |
 | 0c-2 | build the FoundationPose env | `STAGE=fp_env` | log ends with `done fp_env` |
 | 0c-3 | smoke test | `STAGE=fp_check` | `FoundationPose ok: scorer and refiner weights loaded` |
@@ -53,7 +53,15 @@ per user, queue them one after another with `--dependency=afterok:<jobid>`.
 
 ### 0a. Masks for the human clips (IG maskgen)
 
-The perception stages read zed2i mask videos made by IG's maskgen (Grounded-SAM-2). Only the
+**Which camera.** The human rig (IG paper, appendix B) has one ego-centric ZED2i (RGB only:
+the released data has no `zed2i_depth`) and three RealSense RGB-D cameras: `cam1` left-frontal,
+`cam2` top-down and `cam3` right-frontal, 640×480. FoundationPose needs depth, so perception uses a
+RealSense view, chosen with `QAP_HUMAN_CAM` (default `cam2`). The released data already has
+`*_mask` videos for all four cameras; QAP reads them from `$QAP_HUMAN_MASK_ROOT` first, then from
+`$QAP_HUMAN_ROOT`. The maskgen chain below made zed2i masks, which the perception tier does
+not use. Keep them; 0a-6 shows whether the released RealSense masks have label maps.
+
+The maskgen steps read zed2i mask videos made by IG's maskgen (Grounded-SAM-2). Only the
 episodes that the calib / val / test instances use need masks, not whole datasets.
 `STAGE=maskgen` writes that list itself (`python -m qap.perception.clips --list`).
 
@@ -66,21 +74,39 @@ ls -d /usr/local/cuda*
 uv --version || pip install --user uv
 ```
 
-Pick `MG_GPU=4090` for Ada / Ampere cards (RTX 4090, A100, L40 …) and `MG_GPU=5090` for
-Blackwell. The toolkit for that stack must exist. If it lives somewhere else, pass
-`MG_CUDA=/path/to/cuda` in 0a-3: setup stops with an error when nvcc and PyTorch disagree.
+Two user-space installs into your home directory (conda, no root), each with a check:
+
+```bash
+# CUDA 12.1 toolkit, only if /usr/local/cuda-12.1 is missing (maskgen needs nvcc == torch's 12.1)
+conda create -y -p $HOME/cuda-12.1 --override-channels -c nvidia/label/cuda-12.1.0 cuda-toolkit
+$HOME/cuda-12.1/bin/nvcc --version | tail -2          # ... release 12.1
+# FFmpeg 6 shared libraries + binary (torchcodec decodes the videos, maskpost encodes the masks)
+conda create -y -p $HOME/ffmpeg-lib -c conda-forge ffmpeg=6
+ls $HOME/ffmpeg-lib/lib/libavutil.so.58 && $HOME/ffmpeg-lib/bin/ffmpeg -hide_banner -encoders | grep x264rgb
+```
+
+The setup jobs look for FFmpeg in `$HOME/ffmpeg-lib`; pass `FFMPEG=<prefix>` if it is elsewhere.
+
+Pick `MG_GPU=4090` for Ada / Ampere / Hopper cards (RTX 4090, A100, L40, **H100**) and
+`MG_GPU=5090` for Blackwell. The CUDA 13.0 stack needs driver ≥ 580, so a driver that reports
+"CUDA Version: 12.8" (570.x) must use `4090`. On an H100, the `maskgen_env` job adds sm_90 to
+GroundingDINO's CUDA build. IG's list stops at sm_86, which would fail on Hopper with "no kernel
+image is available"; set `GPU_ARCH` for other GPUs. The FoundationPose jobs build for
+`TORCH_CUDA_ARCH_LIST=9.0` by default. The toolkit for that stack must exist; if it lives
+somewhere else, pass `MG_CUDA=/path/to/cuda` in 0a-3. Setup stops with an error when nvcc and
+PyTorch disagree.
 
 **0a-2. Grounded-SAM-2 and the models (login node, needs internet).** IG's scripts expect the
 checkout next to the repository (`../Grounded-SAM-2`). Elsewhere, export `GS2_ROOT` before
 submitting the setup jobs.
 
 ```bash
-cd ..
-git clone https://github.com/IDEA-Research/Grounded-SAM-2.git
-cd Grounded-SAM-2/checkpoints && bash download_ckpts.sh && cd ..
-cd gdino_checkpoints && bash download_ckpts.sh && cd ..
-python3 -c "from huggingface_hub import snapshot_download as d; d('bert-base-uncased', local_dir='bert-base-uncased')"
-cd ../The-Imitator-Game        # back to the repository root (use your folder name)
+REPO=$PWD                                   # run from the repository root
+GS2=$(dirname "$REPO")/Grounded-SAM-2
+git clone https://github.com/IDEA-Research/Grounded-SAM-2.git "$GS2"
+(cd "$GS2/checkpoints" && bash download_ckpts.sh)
+(cd "$GS2/gdino_checkpoints" && bash download_ckpts.sh)
+"$REPO/.venv/bin/python" -c "from huggingface_hub import snapshot_download as d; d('bert-base-uncased', local_dir='$GS2/bert-base-uncased', allow_patterns=['*.json', '*.txt', '*.safetensors'])"
 ```
 
 Check that all three files exist:
@@ -111,14 +137,28 @@ print('datasets:', hids); print('missing prompts:', [h for h in hids if h.replac
 a GPU node:
 
 ```bash
-sbatch -J s4_mgenv --export=ALL,STAGE=maskgen_env,MG_GPU=4090 qap/scripts/setup_week4.sbatch
+sbatch -J s4_mgenv --export=ALL,STAGE=maskgen_env,MG_GPU=4090,MG_CUDA=$HOME/cuda-12.1 qap/scripts/setup_week4.sbatch
 ```
 
-*Check:* the log `s4_mgenv_<jobid>.out` prints `torch … cuda 12.1` and `nvcc … release 12.1`,
-and ends with `maskgen deps ok` and `done maskgen_env`. Failure cases:
+*Check:* the log `s4_mgenv_<jobid>.out` contains, in order:
+- `torch 2.5.1+cu121 cuda 12.1` and `nvcc … release 12.1`;
+- `maskgen deps ok`;
+- `maskgen env: …/examples/baselines/lerobot_dataset/maskgen/.venv/…`;
+- `GroundingDINO CUDA ops ok (… GPU NVIDIA H100 …)`;
+- `PyAV 13.…`;
+- `done maskgen_env`.
+
+The uv lines `Using Python … environment at:` must name `…/maskgen/.venv`, never the repository's
+`.venv`. The job drops a virtualenv inherited from the submitting shell for this reason.
+
+Failure cases:
 - `nvcc CUDA version does not match`: wrong toolkit; pass `MG_CUDA`.
-- `torchcodec import failed`: FFmpeg shared libraries are missing. The error message shows the
-  conda command that installs them; then pass `MASKGEN_FFMPEG_LIB_DIR`.
+- `missing …/ffmpeg-lib/lib/libavutil.so`, or `torchcodec import failed`: FFmpeg is not
+  installed (0a-1).
+- `Failed to load custom C++ ops. Running on CPU mode Only!` followed by an `ImportError` in the
+  last check: the GroundingDINO extension was not built into the maskgen env; send the log.
+- Harmless: `Failed to hardlink files`, `The cache for model files in Transformers … Migrating`,
+  and `SyntaxWarning: invalid escape sequence`.
 
 **0a-4. Generate the masks (job, GPU).**
 
@@ -127,16 +167,29 @@ sbatch -J s4_masks --export=ALL,STAGE=maskgen qap/scripts/setup_week4.sbatch
 ```
 
 The job first writes `qap_runs/week4/perception/needed_clips.txt` and prints `N clips in M human
-datasets (…)`. It then runs Grounded-SAM-2 on the zed2i video of each clip (models are reloaded
-per clip, so allow roughly 1–2 min per clip).
+datasets (…)`. It then makes sure the maskgen env has PyAV 13 and decodes two frames of the first
+clip. On the CUDA 12.1 stack, torchcodec 0.1.1 is too old for IG's video code, so frames are decoded
+with pyav, and torchvision 0.20's pyav reader fails on PyAV ≥ 14 (`open() got an unexpected
+keyword argument 'metadata_errors'`). After that it runs Grounded-SAM-2 on the zed2i video of each
+clip. Models are reloaded per clip, so allow roughly 1–2 min per clip; a clip that takes only
+~12 s did no tracking.
 
-*Check:*
-- the log ends with `maskgen: N clips, 0 failed`;
-- `episode-camera jsonl files:` is at least N;
-- `grep -c FAILED s4_masks_<jobid>.out` prints 0.
+*Check, near the top:*
+- `decoder ok: pyav (PyAV 13.…), frames (2, 3, …)`;
+- `PyAV libx264rgb encoder: yes`. 0a-5 needs it; if it prints `NO`, tell me before running 0a-5.
 
-A rerun skips finished episodes, so resubmitting after a failure or kill only redoes what is
-missing. Spot-check one clip's labels: `head -3` of any
+*Check, at the end:*
+- `maskgen: N clips, 0 failed, K without boxes`;
+- `episode-camera jsonl files:` is N − K.
+
+A clip counts as done only when its `episode_XXX.jsonl` exists: `mask_gen_whole.py` exits normally
+even when it skipped the camera. `NO BOXES` means GroundingDINO found none of the dataset's
+prompted objects in the first frame. A few are fine; 0a-5 gives them all-zero masks. Many from
+one dataset point to a bad prompt in `object_list_all.json`. The job exits with an error when any
+clip FAILED.
+
+A rerun skips episodes that already have a `.jsonl`, so resubmitting after a failure or kill only
+redoes what is missing. Spot-check one clip's labels: `head -3` of any
 `qap_runs/week4/maskgen_raw/human_H*/episode_*/observation.images.zed2i/episode_*.jsonl` should
 show the dataset's prompts as `label`.
 
@@ -164,23 +217,37 @@ cat demos/imitator_human_v1_mask/human_H*/meta/mask_labels/*/observation.images.
 sbatch -J w4_check --export=ALL,STAGE=clips_check --gres=none qap/scripts/week4.sbatch
 ```
 
-*Check:* the log shows `masks: observation.images.zed2i_mask in human_H<N>: True; labels {1: '…',
-2: '…'}`. `masks: NOT FOUND` means `QAP_HUMAN_MASK_ROOT` points to the wrong place.
+For each of `cam1`, `cam2`, `cam3` and `zed2i` of the first clip, the log prints:
+- the RGB shape;
+- the depth feature and the decoded range per channel (or `depth: none`);
+- where the masks were found and their label map.
+
+It also writes previews to `qap_runs/week4/perception/check/<clip>_<cam>.png`: RGB, colour-mapped
+depth and labelled masks side by side, for one clip of up to three datasets.
+
+*Check:* for the camera you will use (`cam2` unless you pick another), `masks: … in …/human_H<N>;
+labels {1: '…', …}` with a non-empty label map, and a `decoded depth` line. In the preview the
+depth panel should show the table and objects in the same place as the RGB panel, and the masks
+should sit on the objects. `labels {}` means the mask video exists but no label map was found.
 
 ### 0b. Camera parameters (`qap/perception/cameras.json`)
 
-Fill in `fx, fy, cx, cy` in pixels at 1280×720 under `"default"`. For a ZED 2i, they are in the
-camera's factory calibration file `SN<serial>.conf`, section `[LEFT_CAM_HD]` (HD = 1280×720). The
-ZED SDK downloads it to `/usr/local/zed/settings/`, or you can fetch it from
-`calib.stereolabs.com/?SN=<serial>`. Use the left camera, which the RGB stream comes from. Add
-`"human_H<N>"` keys only for datasets recorded with another camera or resolution. Leave
+Fill in `fx, fy, cx, cy` (pixels at 640×480) and `depth_scale` in the section of the camera you
+use (`"cam2"` by default). IG publishes neither the RealSense model nor its intrinsics. Values
+depend on the model and on whether depth was aligned to colour, so decide them from the
+`clips_check` output (depth range, RGB/depth alignment in the previews) rather than guessing.
+Add `"human_H<N>/cam2"` keys only for datasets recorded with another camera or resolution. Leave
 `T_world_cam` as `null` unless you know the camera-to-world pose (4×4, metres, OpenCV axes).
 
-`depth_scale` (metres per decoded depth unit) comes from the `clips_check` log (0a-6). It prints
-the zed2i_depth feature and the min / median / max of one decoded frame. Pick the factor that
-puts the median, mostly the table and the scene, at about 0.6–1.0 m. Example: a 16-bit
-millimetre video decoded to [0, 1] gives a median near 0.012, and `depth_scale = 65.535` turns
-that into 0.8 m.
+`depth_scale` (metres per decoded depth unit) comes from the `clips_check` log (0a-6), which
+prints the depth feature and the per-channel min / median / max of two decoded frames. Pick the
+factor that puts the median, mostly the table and the scene, at a plausible camera distance
+(about 0.5–1.2 m). Example: a 16-bit millimetre video decoded to [0, 1] gives a median near
+0.012, and `depth_scale = 65.535` turns that into 0.8 m. If the channels are not equal, depth is
+packed across channels: do not guess a scale, send the line.
+
+To use another RealSense view, pass `QAP_HUMAN_CAM=cam1` (or `cam3`) to every week4 stage from
+`objects` on: `--export=ALL,STAGE=…,QAP_HUMAN_CAM=cam1`.
 
 *Check:* the JSON parses (`python -m json.tool qap/perception/cameras.json`), and `STAGE=clips`
 no longer stops with `fill in [...]` and writes one `clips/<hid>_ep<k>.npz` per clip.
@@ -289,7 +356,7 @@ writes the following:
 - `week4/perception/meshes/<task>/<slot>.obj`: the mesh of every object slot, in its body frame
   and in metres (visual mesh, else the collision mesh);
 - `week4/perception/objects/<task>.json`: the slots, the human mask prompts matched to slots by
-  shared words, and the simulated zed2i camera.
+  shared words, and every simulated camera (cam1–3, zed2i; the env is built with `hi_res=True`).
 
 **Review every `objects/<task>.json`.** The log prints `prompt -> slot` for each task. Fix any
 `"slot"` that is wrong (use `null` for a prompt with no simulator counterpart, such as a hand),
@@ -503,7 +570,8 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
   objects in the human clips. Objects whose real shape differs will get worse poses; the
   precision column of stage 8 shows the effect.
 - **Camera pose assumption.** Unless `T_world_cam` is given, the human camera is assumed to sit
-  where the simulated zed2i does. A misplaced camera shifts every object token.
+  where the simulated camera of the same name (`$QAP_HUMAN_CAM`, default cam2) does. A misplaced
+  camera shifts every object token.
 - **Training data overlap.** The IG baselines train on the 45-task corpus, which includes the
   test tasks at L0–L2, the same as d_θ. The held-out scenes are L3 / G2–G4 for everyone. The
   state baselines and AWR use the same held-out filter.

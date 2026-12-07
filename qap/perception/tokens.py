@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from qap.common.io import load_json, save_json
-from qap.perception.common import camera, perc_dir, quat_wxyz_from_R
+from qap.perception.common import HUMAN_CAM, camera, perc_dir, quat_wxyz_from_R
 from qap.state.schema import FLAG_INDEX, LIFT_EPS, OBJ_DIM, UPRIGHT_COS
 
 MAXN = 16
@@ -38,9 +38,10 @@ def world_from_cam(hid: str, omap: Dict) -> np.ndarray:
     c = camera(hid)
     if c.get("T_world_cam") is not None:
         return np.asarray(c["T_world_cam"], np.float64)
-    T = omap.get("sim_camera", {}).get("T_world_cam")
+    T = (omap.get("sim_cameras") or {}).get(HUMAN_CAM, {}).get("T_world_cam")
     if T is None:
-        raise SystemExit(f"no camera pose for {hid}: set T_world_cam in cameras.json or rerun STAGE=objects")
+        raise SystemExit(f"no camera pose for {hid}/{HUMAN_CAM}: set T_world_cam in cameras.json, or rerun "
+                         f"STAGE=objects (it now exports every simulated camera)")
     return np.asarray(T, np.float64)
 
 

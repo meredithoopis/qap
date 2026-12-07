@@ -22,6 +22,13 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?submit with sbatch from the repository root}"
 REPO=$PWD
 if command -v conda >/dev/null 2>&1; then conda deactivate 2>/dev/null || true; fi
+# A virtualenv active in the submitting shell leaks in through --export=ALL, and `uv pip install`
+# would then install maskgen's packages into it instead of the maskgen env: drop it.
+if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+  PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$VIRTUAL_ENV/bin" | paste -sd: -)
+  unset VIRTUAL_ENV
+fi
+export UV_LINK_MODE=copy                  # cache and envs are on different filesystems
 export PYTHONUNBUFFERED=1
 export QAP_DATA_ROOT=${QAP_DATA_ROOT:-$PWD/qap_runs}
 export QAP_HUMAN_ROOT=${QAP_HUMAN_ROOT:-$PWD/demos/imitator_human_v1}
@@ -37,7 +44,20 @@ FP_ENV=${FP_ENV:-foundationpose}
 FP_ROOT=${FP_ROOT:-$HOME/FoundationPose}
 FP_CUDA=${FP_CUDA:-/usr/local/cuda}                           # CUDA toolkit with nvcc for the FP builds
 
+FFMPEG=${FFMPEG:-$HOME/ffmpeg-lib}                           # conda prefix with FFmpeg 6 (shared libs + binary)
+
 need() { [[ -e "$1" ]] || { echo "missing $1 ${2:-}"; exit 1; }; }
+use_ffmpeg() {   # torchcodec (mask generation) and the mask-video encoder need FFmpeg 4-7 shared libraries
+  need "$FFMPEG/lib/libavutil.so" "(conda create -y -p $FFMPEG -c conda-forge ffmpeg=6, WEEK4_RUN_GUIDE.md 0a-1)"
+  export LD_LIBRARY_PATH="$FFMPEG/lib:${LD_LIBRARY_PATH:-}" PATH="$PATH:$FFMPEG/bin"
+}
+# On the CUDA 12.1 stack (torch 2.5.1) torchcodec is 0.1.1, which lacks the seek_mode argument IG's
+# video_utils passes, so frames are decoded with pyav through torchvision 0.20's VideoReader. That
+# reader calls av.open(..., metadata_errors=...), which PyAV 14 removed, and IG's pyproject only asks
+# for av>=13: keep PyAV 13 in the maskgen env (no-op when it is already there).
+pin_av() {
+  uv pip install --python "$MG/.venv/bin/python" "av>=13.0,<14"
+}
 echo "$STAGE on $(hostname), job ${SLURM_JOB_ID:-}, GPU=${CUDA_VISIBLE_DEVICES:-none}  $(date)"
 start=$(date +%s)
 
@@ -45,9 +65,42 @@ case "$STAGE" in
   maskgen_env)   # build IG's maskgen env (uv, $MG/.venv) and its GroundingDINO CUDA extension
     need "$GS2/sam2" "(clone Grounded-SAM-2 next to the repo first)"
     command -v uv >/dev/null || { echo "uv not found: pip install --user uv (login node)"; exit 1; }
+    # GroundingDINO's setup.py lists explicit -gencode flags (sm_70..sm_86 below CUDA 13), so torch adds
+    # no flags for the GPU it builds on: an H100 (sm_90) would fail with "no kernel image is available".
+    # Add sm_$GPU_ARCH (default 90 = H100) to that list once.
+    python3 - "$GS2/grounding_dino/setup.py" "${GPU_ARCH:-90}" <<'PY'
+import sys
+from pathlib import Path
+p, arch = Path(sys.argv[1]), sys.argv[2]
+t = p.read_text(encoding="utf-8")
+flag = f'"-gencode=arch=compute_{arch},code=sm_{arch}",'
+anchor = '"-gencode=arch=compute_86,code=sm_86",'
+if flag in t:
+    print(f"GroundingDINO setup.py already builds sm_{arch}")
+elif anchor not in t:
+    sys.exit(f"cannot find {anchor} in {p}: add {flag} to its nvcc flags by hand")
+else:
+    p.write_text(t.replace(anchor, anchor + "\n            " + flag), encoding="utf-8")
+    print(f"patched {p}: + sm_{arch}")
+PY
+    use_ffmpeg
     cd "$MG"
     bash use_pyproject.sh "${MG_GPU:?pass MG_GPU=4090 (CUDA 12.1) or MG_GPU=5090 (CUDA 13.0)}"
-    GS2_ROOT=$GS2 MASKGEN_CUDA_HOME=${MG_CUDA:-} bash setup_maskgen_env.sh ;;   # ends with "maskgen deps ok"
+    GS2_ROOT=$GS2 MASKGEN_CUDA_HOME=${MG_CUDA:-} MASKGEN_FFMPEG_LIB_DIR=$FFMPEG/lib \
+      bash setup_maskgen_env.sh                  # ends with "maskgen deps ok"
+    [[ "$MG_GPU" == 5090 ]] || pin_av
+    # IG's smoke test does not notice when GroundingDINO's CUDA ops fail to load (it then warns
+    # "Running on CPU mode Only!" and the GPU path fails later): check them on this GPU.
+    "$MG/.venv/bin/python" - <<'PY'
+import av
+import torch
+import sam2  # noqa: F401
+from groundingdino import _C  # noqa: F401
+print("maskgen env:", torch.__file__)
+print(f"GroundingDINO CUDA ops ok (torch {torch.__version__}, GPU {torch.cuda.get_device_name(0)})")
+print(f"PyAV {av.__version__}")
+PY
+    ;;
 
   maskgen)       # Grounded-SAM-2 masks for the zed2i video of every clip the instances use
     need "$MG/.venv/bin/activate" "(run STAGE=maskgen_env first)"
@@ -58,10 +111,30 @@ case "$STAGE" in
     mkdir -p "$(dirname "$LIST")"
     python -m qap.perception.clips --list "$LIST"          # main venv: '<hid> <episode>' per clip
     deactivate
+    BACKEND=${MG_BACKEND:-pyav}          # torchcodec only works on the CUDA 13.0 (5090) stack
+    [[ "$BACKEND" == pyav ]] && pin_av
     source "$MG/.venv/bin/activate"
-    n=0; fail=0; total=$(wc -l < "$LIST")
+    use_ffmpeg
+    # mask_gen_whole.py catches decoding errors, skips the camera and still exits 0: decode two frames
+    # of the first clip here so a broken decoder stops the job now, not after every clip has failed.
+    read -r hid0 _ < "$LIST"
+    vid0=$(find "$QAP_HUMAN_ROOT/$hid0/videos/$KEY" -name "*.mp4" | sort | head -1)
+    need "$vid0" "(no $KEY video for $hid0 under $QAP_HUMAN_ROOT)"
+    python - "$REPO/examples/baselines/lerobot_dataset" "$vid0" "$BACKEND" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import av
+from video_utils import decode_video_frames
+f = decode_video_frames(sys.argv[2], [0.0, 0.5], tolerance_s=0.2, backend=sys.argv[3])
+print(f"decoder ok: {sys.argv[3]} (PyAV {av.__version__}), frames {tuple(f.shape)} from {sys.argv[2]}")
+# STAGE=maskpost writes the mask videos with PyAV's own FFmpeg and the libx264rgb encoder
+print("PyAV libx264rgb encoder:", "yes" if "libx264rgb" in av.codecs_available else "NO (STAGE=maskpost will fail)")
+PY
+    n=0; fail=0; noboxes=""; total=$(wc -l < "$LIST")
+    runlog=$(mktemp)
     while read -r hid ep; do
       n=$((n + 1))
+      e3=$(printf '%03d' "$ep")
       echo "[maskgen $n/$total] $hid episode $ep"
       python "$MG/mask_gen_whole.py" --dataset-root "$QAP_HUMAN_ROOT" --output-root "$MASKGEN_OUT" \
         --task-domain human --task-id "$hid" --episode-id "$ep" --video-key "$KEY" \
@@ -70,15 +143,28 @@ case "$STAGE" in
         --gdino-config "$GS2/grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py" \
         --gdino-checkpoint "$GS2/gdino_checkpoints/groundingdino_swint_ogc.pth" --bert-base-path "$BERT" \
         --box-threshold 0.35 --text-threshold 0.25 --max-boxes-per-label 3 --infer-boxes-per-label-from-prompt \
-        --video-backend torchcodec --mask-storage packbits --no-save-frame-images --no-save-vis-grid < /dev/null \
-        || { echo "  FAILED: $hid episode $ep"; fail=$((fail + 1)); }
+        --video-backend "$BACKEND" --mask-storage packbits --no-save-frame-images --no-save-vis-grid \
+        < /dev/null 2>&1 | tee "$runlog" || true
+      # success = the episode index exists (the script exits 0 even when it skipped the camera)
+      if [[ -s "$MASKGEN_OUT/$hid/episode_$e3/$KEY/episode_$e3.jsonl" ]]; then
+        :
+      elif grep -q "no boxes found" "$runlog"; then
+        echo "  NO BOXES: $hid episode $ep (GroundingDINO found none of the prompted objects)"
+        noboxes="$noboxes $hid:$ep"
+      else
+        echo "  FAILED: $hid episode $ep"; fail=$((fail + 1))
+      fi
     done < "$LIST"
-    echo "maskgen: $n clips, $fail failed (rerun to retry: finished episodes are skipped)"
-    find "$MASKGEN_OUT" -name "episode_*.jsonl" | wc -l | xargs echo "episode-camera jsonl files:" ;;
+    rm -f "$runlog"
+    echo "maskgen: $n clips, $fail failed, $(wc -w <<< "$noboxes") without boxes${noboxes:+ (}${noboxes# }${noboxes:+)}"
+    echo "  (rerun to retry: episodes that already have a .jsonl are skipped)"
+    find "$MASKGEN_OUT" -name "episode_*.jsonl" -size +0 | wc -l | xargs echo "episode-camera jsonl files:"
+    (( fail == 0 )) || { echo "maskgen: $fail clips failed, see the [mask_gen_whole] error lines above"; exit 1; } ;;
 
   maskpost)      # copy the needed human datasets and add the zed2i_mask videos + label maps
     need "$LIST" "(run STAGE=maskgen first)"
     source "$MG/.venv/bin/activate"
+    use_ffmpeg
     hids=$(cut -d' ' -f1 "$LIST" | sort -u | paste -sd, -)
     resume=""; [[ -d "$QAP_HUMAN_MASK_ROOT" ]] && resume="--resume"
     # episodes without masks (not used by any instance) get all-zero mask videos
@@ -95,7 +181,8 @@ case "$STAGE" in
     cd "$FP_ROOT"
     conda env list | grep -qE "^$FP_ENV[[:space:]]" || conda env create -f environment.yml -n "$FP_ENV"
     conda activate "$FP_ENV"
-    export CUDA_HOME=$FP_CUDA PATH="$FP_CUDA/bin:$PATH" FORCE_CUDA=1
+    # FORCE_CUDA + an explicit arch list: build the CUDA kernels for this GPU even if detection fails
+    export CUDA_HOME=$FP_CUDA PATH="$FP_CUDA/bin:$PATH" FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-9.0}
     python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
     python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/pytorch3d.git"
     python -m pip install --no-build-isolation "git+https://github.com/NVlabs/nvdiffrast.git"
@@ -107,7 +194,7 @@ case "$STAGE" in
     eval "$(conda shell.bash hook)"
     conda activate "$FP_ENV"
     cd "$FP_ROOT"
-    export CUDA_HOME=$FP_CUDA PATH="$FP_CUDA/bin:$PATH"
+    export CUDA_HOME=$FP_CUDA PATH="$FP_CUDA/bin:$PATH" TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-9.0}
     python - <<'PY'
 import sys
 sys.path.insert(0, ".")
