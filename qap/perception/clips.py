@@ -14,6 +14,7 @@ data) whose info.json has observation.images.<cam>_mask.
 
     python -m qap.perception.clips --list F.txt   # '<hid> <episode>' per needed clip (maskgen input)
     python -m qap.perception.clips --check        # every camera: depth encoding, masks, previews
+    python -m qap.perception.clips --peek human_H22   # start / middle / end previews of 2 used episodes
     python -m qap.perception.clips [--frames 8 --scale 0.5]
 """
 
@@ -238,6 +239,26 @@ def check(n_preview: int = 3) -> None:
                 print(f"preview {name} {cam}: FAILED {type(e).__name__}: {e}")
 
 
+def peek(hid: str, n_eps: int = 2, n_t: int = 3) -> None:
+    """Previews (RGB | depth | labelled masks) at the start, middle and end of the first n_eps
+    episodes of `hid` that the instances use, to see which human object is which."""
+    from qap.multistep import human
+
+    eps = sorted({c["ep"] for c in needed_clips().values() if c["hid"] == hid})[:n_eps]
+    if not eps:
+        raise SystemExit(f"{hid}: no clip of this dataset is used by the instances")
+    out_dir = perc_dir("check")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mds, labels = _mask_dataset(hid), mask_labels(hid)
+    print(f"{hid} mask labels: {labels}")
+    for ep in eps:
+        ds, ep, T = human.clip(hid, ep)
+        for i, t in enumerate(_snap(ds, T, list(np.linspace(0.0, max(0.0, T - 1.0 / ds.fps), n_t)))):
+            out = out_dir / f"peek_{hid}_ep{ep:04d}_{i}.png"
+            _preview(ds, mds, HUMAN_CAM, ep, t, labels, out)
+            print(f"{hid} episode {ep}: t = {t:.1f} of {T:.1f} s -> {out}")
+
+
 def extract(name: str, c: Dict, n: int, scale: float) -> Optional[str]:
     from qap.multistep import human
 
@@ -281,11 +302,16 @@ def main() -> None:
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--list", type=str, default=None,
                     help="write the needed clips as '<hid> <episode>' lines to this file and exit (for maskgen)")
+    ap.add_argument("--peek", type=str, default=None,
+                    help="human dataset (e.g. human_H22): previews at the start / middle / end of 2 used episodes")
     ap.add_argument("--frames", type=int, default=8)
     ap.add_argument("--scale", type=float, default=0.5)
     args = ap.parse_args()
     if args.check:
         check()
+        return
+    if args.peek:
+        peek(args.peek)
         return
     if args.list:
         clips = needed_clips()

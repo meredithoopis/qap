@@ -3,7 +3,9 @@
 Per key frame, the robot-state object tokens of the task's scene are rebuilt from the human
 poses: every simulator slot starts from its pose in the step-bank G0 scene (seed SEED0), and a
 slot that a human object maps to (perception/objects/<task>.json) takes the human pose
-T_world_cam @ T_cam_obj instead. Flags: is_static / is_articulated from the slot, lifted and
+T_world_cam @ T_cam_obj instead (if several human objects map to one slot, the one that moved
+most in that clip; two static slots of one category, such as two bowls, are assigned by their
+distances to the moving objects, see match_twins). Flags: is_static / is_articulated from the slot, lifted and
 upright from the pose (lifted against the object's first observed height), robot flags 0,
 latched flags 0. A slot without a pose in a frame keeps its last observed pose (else the next).
 Codes g_phi(psi(x)) use the Week 3 goal head.
@@ -19,10 +21,11 @@ G0/G1 goal states), and the same for the START code (should be lower).
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 import numpy as np
 import torch
@@ -57,6 +60,36 @@ def scene_defaults(task: str):
     raise SystemExit(f"no step-bank G0 scene for {task}")
 
 
+def _first_pos(P, Twc: np.ndarray, o: int) -> np.ndarray:
+    f = int(np.argmax(P["valid"][:, o]))
+    return (Twc @ P["pose"][f, o].astype(np.float64))[:3, 3]
+
+
+def match_twins(use: Dict[int, int], slots: List[Dict], base: np.ndarray, P, Twc: np.ndarray) -> Dict[int, int]:
+    """Static slots of one category (TransFood's source and destination bowls) are told apart by
+    role, not by the colour word of the mask label (GroundingDINO mixes up grey / cyan): per clip,
+    their human objects are permuted so that the first-frame distances to the moving objects best
+    match the slots' distances in the G0 scene (the spoon starts in the source bowl)."""
+    movers = [si for si in use if not slots[si]["is_static"]]
+    groups: Dict[str, List[int]] = defaultdict(list)
+    for si in use:
+        if slots[si]["is_static"]:
+            groups[slots[si]["category"]].append(si)
+    out = dict(use)
+    for sis in groups.values():
+        if len(sis) < 2 or not movers:
+            continue
+        mpos = {m: _first_pos(P, Twc, use[m]) for m in movers}
+
+        def cost(perm) -> float:
+            return sum(abs(float(np.linalg.norm(base[s, :3] - base[m, :3]))
+                           - float(np.linalg.norm(_first_pos(P, Twc, o) - mpos[m])))
+                       for s, o in zip(sis, perm) for m in movers)
+
+        out.update(zip(sis, min(itertools.permutations([use[s] for s in sis]), key=cost)))
+    return out
+
+
 def build_tokens(clip: Path, poses: Path) -> Dict:
     z, P = np.load(clip), np.load(poses)
     task, hid = str(z["task"]), str(z["hid"])
@@ -69,13 +102,21 @@ def build_tokens(clip: Path, poses: Path) -> Dict:
     n_f = P["pose"].shape[0]
     obj = np.repeat(base[None], n_f, 0).copy()
     observed = np.zeros((n_f, MAXN), bool)
+    # Several human objects may map to one slot (e.g. two books, one simulated book): per clip,
+    # the slot takes the one that moved most (largest distance from its first observed position).
+    cand: Dict[int, List[int]] = defaultdict(list)
     for o, ob in enumerate(objects):
         si = slot_idx.get(ob.get("slot"))
-        if si is None or si >= MAXN:
-            continue
+        if si is not None and si < MAXN and P["valid"][:, o].any():
+            cand[si].append(o)
+
+    def moved(o: int) -> float:
+        t = (Twc @ P["pose"][P["valid"][:, o], o].astype(np.float64))[:, :3, 3]
+        return float(np.linalg.norm(t - t[0], axis=1).max())
+
+    use = match_twins({si: max(os_, key=moved) for si, os_ in cand.items()}, slots, base, P, Twc)
+    for si, o in sorted(use.items()):
         frames = [f for f in range(n_f) if P["valid"][f, o]]
-        if not frames:
-            continue
         Tw = {f: Twc @ P["pose"][f, o].astype(np.float64) for f in frames}
         z0 = float(Tw[frames[0]][2, 3])
         for f in range(n_f):

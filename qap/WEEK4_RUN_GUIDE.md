@@ -246,6 +246,11 @@ implies (`object 'hamburger': … px at … m -> fx 385: … cm, fx 610: … cm`
 real-world sizes, fy = fx, cx = 320, cy = 240. A 3% error in fx moves an object 30 cm off the
 optical axis by about 1 cm.
 
+For IG-10K this is already done: `cameras.json` ships fx = fy = 385, cx = 320, cy = 240 for cam1–3.
+On human_H17 the ketchup bottle measures 19 × 7.5 cm at fx 385 in cam1 (7.5 cm wide in all three
+views) but only 12 × 4.7 cm at fx 610, which is too small for a squeeze bottle. These are
+estimates, not a calibration; the caveats section says so.
+
 Add `"human_H<N>/cam2"` keys only for datasets recorded with another camera or resolution. Leave
 `T_world_cam` as `null` unless you know the camera-to-world pose (4×4, metres, OpenCV axes).
 
@@ -364,7 +369,17 @@ writes the following:
 **Review every `objects/<task>.json`.** The log prints `prompt -> slot` for each task. Fix any
 `"slot"` that is wrong (use `null` for a prompt with no simulator counterpart, such as a hand),
 then set `"reviewed": true`. A reviewed map is kept when the stage runs again; meshes and camera
-are refreshed.
+are refreshed. Slot names are often opaque (`103762-0`, `072_electronicscale`), so many correct
+pairs score 0 and must be set by hand. Map a human object to the simulator object that plays the
+same role, even if it looks different (hamburger -> `005_french-fries`, fish roe ball ->
+`069_vagetable`). Two prompts may share one slot (two books, one simulated book): FoundationPose
+poses both, and `tokens` keeps the one that moved most in each clip. Two static slots of one
+category (TransFood's source and destination bowls) need no particular order: the mask labels'
+colour words are unreliable (in H22's cam2 masks "grey small bowl" sits on the cyan bowl), so
+`tokens` assigns them per clip by their distances to the moving objects (the spoon starts in the
+source bowl). `STAGE=clips_peek,PEEK=human_H<N>` saves labelled start / middle / end previews
+if you want to look. Review before `STAGE=clips`:
+each clip copies the map, so after a later fix delete `clips/*.npz` and rerun.
 
 ### 4–5. Clips (`STAGE=clips_check`, then `STAGE=clips`)
 
@@ -569,6 +584,9 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
   is also near 0%, the problem is the data or the action space, not the policy class.
 - **Planner rows are an oracle controller.** They show QAP's labels with a perfect executor and
   must not be compared with the baselines' success, which comes from learned policies.
+- **Estimated intrinsics.** The RealSense intrinsics (fx = fy = 385, principal point at the image
+  centre) were estimated from object sizes, not taken from a calibration. A few percent of
+  focal error scales object positions off the optical axis by the same few percent.
 - **Meshes are the simulator's.** FoundationPose fits the simulated object meshes to the real
   objects in the human clips. Objects whose real shape differs will get worse poses; the
   precision column of stage 8 shows the effect.

@@ -154,7 +154,9 @@ case "$STAGE" in
     python -m qap.perception.objects --procs 4 ;;
   clips_check) # 4.2a: depth encoding and mask availability (prints only)
     python -m qap.perception.clips --check ;;
-  clips)      # 4.2b: key frames (rgb, metric depth, object masks) of every human clip used
+  clips_peek)  # start / middle / end previews of one human dataset (PEEK=human_H22)
+    python -m qap.perception.clips --peek "${PEEK:?pass PEEK=human_H<N>}" ;;
+  clips)    # 4.2b: key frames (rgb, metric depth, object masks) of every human clip used
     python -m qap.perception.clips --frames "${FRAMES:-8}" --scale "${SCALE:-0.5}" ;;
   pose)       # 4.3: FoundationPose per object and key frame (FoundationPose conda env)
     need_gpu

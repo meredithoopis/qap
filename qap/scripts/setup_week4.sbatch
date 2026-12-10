@@ -47,6 +47,16 @@ FP_CUDA=${FP_CUDA:-/usr/local/cuda}                           # CUDA toolkit wit
 FFMPEG=${FFMPEG:-$HOME/ffmpeg-lib}                           # conda prefix with FFmpeg 6 (shared libs + binary)
 
 need() { [[ -e "$1" ]] || { echo "missing $1 ${2:-}"; exit 1; }; }
+fp_host_compiler() {   # the active env's gcc for nvcc, torch extensions and CMake; fail fast if nvcc rejects it
+  local t
+  CC=$(command -v "${CC:-gcc}" || command -v gcc); CXX=$(command -v "${CXX:-g++}" || command -v g++)
+  export CC CXX CUDAHOSTCXX=$CXX
+  echo "host compiler: $CXX ($("$CXX" -dumpfullversion 2>/dev/null || "$CXX" -dumpversion)), nvcc $(nvcc --version | grep -o 'release [0-9.]*')"
+  t=$(mktemp -d)
+  echo '__global__ void k() {} int main() { k<<<1, 1>>>(); return 0; }' > "$t/t.cu"
+  nvcc -ccbin "$CXX" "$t/t.cu" -o "$t/t" || { echo "nvcc rejects $CXX (CUDA 12.2 needs gcc <= 12; see FP_GCC)"; exit 1; }
+  rm -rf "$t"; echo "nvcc + host compiler ok"
+}
 use_ffmpeg() {   # torchcodec (mask generation) and the mask-video encoder need FFmpeg 4-7 shared libraries
   need "$FFMPEG/lib/libavutil.so" "(conda create -y -p $FFMPEG -c conda-forge ffmpeg=6, WEEK4_RUN_GUIDE.md 0a-1)"
   export LD_LIBRARY_PATH="$FFMPEG/lib:${LD_LIBRARY_PATH:-}" PATH="$PATH:$FFMPEG/bin"
@@ -181,12 +191,22 @@ PY
     cd "$FP_ROOT"
     conda env list | grep -qE "^$FP_ENV[[:space:]]" || conda env create -f environment.yml -n "$FP_ENV"
     conda activate "$FP_ENV"
+    # environment.yml is unpinned and now pulls gcc 15 and Eigen 5; nvcc 12.x accepts gcc <= 12
+    # (FP_GCC to change) and FoundationPose's C++ code is written against Eigen 3.4
+    conda install -y -n "$FP_ENV" -c conda-forge "gcc_impl_linux-64=${FP_GCC:-12}.*" \
+      "gxx_impl_linux-64=${FP_GCC:-12}.*" "eigen=3.4.*"
+    conda deactivate; conda activate "$FP_ENV"         # re-run the compiler activation scripts
     # FORCE_CUDA + an explicit arch list: build the CUDA kernels for this GPU even if detection fails
     export CUDA_HOME=$FP_CUDA PATH="$FP_CUDA/bin:$PATH" FORCE_CUDA=1 TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-9.0}
+    export CMAKE_POLICY_VERSION_MINIMUM=3.5           # CMake 4 rejects old cmake_minimum_required lines
+    fp_host_compiler
     python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
     python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/pytorch3d.git"
     python -m pip install --no-build-isolation "git+https://github.com/NVlabs/nvdiffrast.git"
     python -m pip install -r requirements.txt
+    # recent warp-lang wheels on PyPI are CUDA 13 builds (driver >= 580) and fall back to CPU on
+    # older drivers; FoundationPose runs its depth filters as Warp CUDA kernels. 1.11 = CUDA 12.8
+    python -m pip install "warp-lang<1.12"
     bash build_all_conda.sh ;;
 
   fp_check)      # imports, CUDA rasteriser, both networks' weights; the demo if demo_data/ exists
@@ -204,7 +224,20 @@ import nvdiffrast.torch as dr
 dr.RasterizeCudaContext()
 print("nvdiffrast CUDA rasteriser ok")
 import trimesh  # noqa: F401
+import warp as wp
+wp.init()
+if not wp.is_cuda_available():
+    sys.exit(f"Warp {wp.config.version} has no CUDA device (driver too old for this build): "
+             "pip install 'warp-lang<1.12' in the FoundationPose env")
+print(f"Warp {wp.config.version} CUDA ok")
 from estimater import FoundationPose, PoseRefinePredictor, ScorePredictor  # noqa: F401
+try:
+    from Utils import bilateral_filter_depth, erode_depth
+    d = torch.rand(480, 640).numpy().astype("float32")
+    bilateral_filter_depth(erode_depth(d, radius=2, device="cuda"), radius=2, device="cuda")
+    print("FoundationPose depth filters (Warp, CUDA) ok")
+except ImportError as e:
+    print(f"(depth filter check skipped: {e})")
 ScorePredictor()
 PoseRefinePredictor()
 print("FoundationPose ok: scorer and refiner weights loaded")
