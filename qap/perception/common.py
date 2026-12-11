@@ -64,11 +64,14 @@ def mask_root() -> Optional[Path]:
 
 
 def mask_roots() -> List[Path]:
-    """Where to look for mask videos, in order: the maskgen output, then the human datasets
-    themselves (the released IG data already carries *_mask videos for every camera)."""
+    """Where to look for mask videos, in order: masks of $QAP_HUMAN_CAM made again by maskgen
+    (week4/perception/human_masks_<cam>, setup_week4.sbatch MG_KEY=...; only the datasets segmented
+    again), the zed2i maskgen output, then the human datasets themselves (the released IG data
+    already carries *_mask videos for every camera)."""
     from qap.multistep.human import human_root
 
-    roots = [r for r in (mask_root(), human_root()) if r is not None]
+    roots = [r for r in (perc_dir(f"human_masks_{HUMAN_CAM}"), mask_root(), human_root())
+             if r is not None and r.exists()]
     return list(dict.fromkeys(roots))
 
 

@@ -39,7 +39,13 @@ GS2=${GS2_ROOT:-$(cd "$REPO/.." && pwd)/Grounded-SAM-2}     # IG's default locat
 BERT=${BERT:-$GS2/bert-base-uncased}
 MASKGEN_OUT=${MASKGEN_OUT:-$QAP_DATA_ROOT/week4/maskgen_raw}  # intermediate packbits masks
 LIST=$QAP_DATA_ROOT/week4/perception/needed_clips.txt
-KEY=observation.images.zed2i
+KEY=${MG_KEY:-observation.images.zed2i}                      # camera to segment (maskgen, maskpost)
+# zed2i masks go into the copy of the datasets; any other camera into its own root, which
+# qap.perception.common.mask_roots() checks first (only the datasets segmented again are there)
+if [[ "$KEY" == observation.images.zed2i ]]; then MASK_OUT=$QAP_HUMAN_MASK_ROOT
+else MASK_OUT=$QAP_DATA_ROOT/week4/perception/human_masks_${KEY##*.}; fi
+MG_BOX_TH=${MG_BOX_TH:-0.35}                                  # GroundingDINO box threshold (IG: 0.35)
+# MG_HIDS=human_H46:human_H27 limits maskgen / maskpost to these datasets (':'-separated)
 FP_ENV=${FP_ENV:-foundationpose}
 FP_ROOT=${FP_ROOT:-$HOME/FoundationPose}
 FP_CUDA=${FP_CUDA:-/usr/local/cuda}                           # CUDA toolkit with nvcc for the FP builds
@@ -121,13 +127,19 @@ PY
     mkdir -p "$(dirname "$LIST")"
     python -m qap.perception.clips --list "$LIST"          # main venv: '<hid> <episode>' per clip
     deactivate
+    RUN=$LIST
+    if [[ -n "${MG_HIDS:-}" ]]; then
+      RUN=$LIST.${KEY##*.}.sel
+      grep -E "^(${MG_HIDS//:/|}) " "$LIST" > "$RUN" || { echo "no clip of $MG_HIDS in $LIST"; exit 1; }
+    fi
+    echo "maskgen: $KEY, box threshold $MG_BOX_TH, $(wc -l < "$RUN") clips${MG_HIDS:+ of $MG_HIDS}"
     BACKEND=${MG_BACKEND:-pyav}          # torchcodec only works on the CUDA 13.0 (5090) stack
     [[ "$BACKEND" == pyav ]] && pin_av
     source "$MG/.venv/bin/activate"
     use_ffmpeg
     # mask_gen_whole.py catches decoding errors, skips the camera and still exits 0: decode two frames
     # of the first clip here so a broken decoder stops the job now, not after every clip has failed.
-    read -r hid0 _ < "$LIST"
+    read -r hid0 _ < "$RUN"
     vid0=$(find "$QAP_HUMAN_ROOT/$hid0/videos/$KEY" -name "*.mp4" | sort | head -1)
     need "$vid0" "(no $KEY video for $hid0 under $QAP_HUMAN_ROOT)"
     python - "$REPO/examples/baselines/lerobot_dataset" "$vid0" "$BACKEND" <<'PY'
@@ -140,7 +152,7 @@ print(f"decoder ok: {sys.argv[3]} (PyAV {av.__version__}), frames {tuple(f.shape
 # STAGE=maskpost writes the mask videos with PyAV's own FFmpeg and the libx264rgb encoder
 print("PyAV libx264rgb encoder:", "yes" if "libx264rgb" in av.codecs_available else "NO (STAGE=maskpost will fail)")
 PY
-    n=0; fail=0; noboxes=""; total=$(wc -l < "$LIST")
+    n=0; fail=0; noboxes=""; total=$(wc -l < "$RUN")
     runlog=$(mktemp)
     while read -r hid ep; do
       n=$((n + 1))
@@ -152,7 +164,7 @@ PY
         --sam2-checkpoint "$GS2/checkpoints/sam2.1_hiera_large.pt" --sam2-config configs/sam2.1/sam2.1_hiera_l.yaml \
         --gdino-config "$GS2/grounding_dino/groundingdino/config/GroundingDINO_SwinT_OGC.py" \
         --gdino-checkpoint "$GS2/gdino_checkpoints/groundingdino_swint_ogc.pth" --bert-base-path "$BERT" \
-        --box-threshold 0.35 --text-threshold 0.25 --max-boxes-per-label 3 --infer-boxes-per-label-from-prompt \
+        --box-threshold "$MG_BOX_TH" --text-threshold 0.25 --max-boxes-per-label 3 --infer-boxes-per-label-from-prompt \
         --video-backend "$BACKEND" --mask-storage packbits --no-save-frame-images --no-save-vis-grid \
         < /dev/null 2>&1 | tee "$runlog" || true
       # success = the episode index exists (the script exits 0 even when it skipped the camera)
@@ -164,8 +176,9 @@ PY
       else
         echo "  FAILED: $hid episode $ep"; fail=$((fail + 1))
       fi
-    done < "$LIST"
+    done < "$RUN"
     rm -f "$runlog"
+    python3 "$REPO/qap/perception/maskgen_summary.py" "$MASKGEN_OUT" "$KEY" $(cut -d' ' -f1 "$RUN" | sort -u)
     echo "maskgen: $n clips, $fail failed, $(wc -w <<< "$noboxes") without boxes${noboxes:+ (}${noboxes# }${noboxes:+)}"
     echo "  (rerun to retry: episodes that already have a .jsonl are skipped)"
     find "$MASKGEN_OUT" -name "episode_*.jsonl" -size +0 | wc -l | xargs echo "episode-camera jsonl files:"
@@ -176,12 +189,15 @@ PY
     source "$MG/.venv/bin/activate"
     use_ffmpeg
     hids=$(cut -d' ' -f1 "$LIST" | sort -u | paste -sd, -)
-    resume=""; [[ -d "$QAP_HUMAN_MASK_ROOT" ]] && resume="--resume"
+    [[ -n "${MG_HIDS:-}" ]] && hids=${MG_HIDS//:/,}
+    resume=""; [[ -d "$MASK_OUT" ]] && resume="--resume"
+    echo "maskpost: $KEY masks of $hids -> $MASK_OUT"
     # episodes without masks (not used by any instance) get all-zero mask videos
     python "$MG/postprocess_maskgen_whole_to_lerobot.py" --source-root "$QAP_HUMAN_ROOT" \
-      --mask-root "$MASKGEN_OUT" --output-root "$QAP_HUMAN_MASK_ROOT" --mode batch --task-ids "$hids" \
+      --mask-root "$MASKGEN_OUT" --output-root "$MASK_OUT" --mode batch --task-ids "$hids" \
       --copy-selected-tasks-only --video-keys "$KEY" --missing-policy zero --save-label-map $resume
-    ls "$QAP_HUMAN_MASK_ROOT"/*/meta/mask_labels/*/${KEY}_mask/global.json ;;
+    ls "$MASK_OUT"/*/meta/mask_labels/*/${KEY}_mask/global.json
+    for g in "$MASK_OUT"/*/meta/mask_labels/*/${KEY}_mask/global.json; do echo "$g: $(tr -d '\n ' < "$g")"; done ;;
 
   fp_env)        # FoundationPose conda env, following its README "Env setup option 2: conda (local)"
     need "$FP_ROOT/environment.yml" "(git clone https://github.com/NVlabs/FoundationPose $FP_ROOT first)"

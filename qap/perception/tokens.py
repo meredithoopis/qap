@@ -72,21 +72,24 @@ def match_twins(use: Dict[int, int], slots: List[Dict], base: np.ndarray, P, Twc
     match the slots' distances in the G0 scene (the spoon starts in the source bowl)."""
     movers = [si for si in use if not slots[si]["is_static"]]
     groups: Dict[str, List[int]] = defaultdict(list)
-    for si in use:
-        if slots[si]["is_static"]:
-            groups[slots[si]["category"]].append(si)
+    for si, s in enumerate(slots[:MAXN]):
+        if s["is_static"]:
+            groups[s["category"]].append(si)
     out = dict(use)
     for sis in groups.values():
-        if len(sis) < 2 or not movers:
+        objs = [use[s] for s in sis if s in use]
+        if len(sis) < 2 or not objs or not movers:
             continue
         mpos = {m: _first_pos(P, Twc, use[m]) for m in movers}
 
-        def cost(perm) -> float:
+        def cost(perm) -> float:     # perm: the slots taken by objs, in order
             return sum(abs(float(np.linalg.norm(base[s, :3] - base[m, :3]))
                            - float(np.linalg.norm(_first_pos(P, Twc, o) - mpos[m])))
-                       for s, o in zip(sis, perm) for m in movers)
+                       for s, o in zip(perm, objs) for m in movers)
 
-        out.update(zip(sis, min(itertools.permutations([use[s] for s in sis]), key=cost)))
+        for s in sis:                 # an observed bowl may take either slot, even if the other has no pose
+            out.pop(s, None)
+        out.update(zip(min(itertools.permutations(sis, len(objs)), key=cost), objs))
     return out
 
 

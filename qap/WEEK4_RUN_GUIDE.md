@@ -409,6 +409,22 @@ Output: `week4/perception/poses/<clip>.npz` (`pose [frames, objects, 4, 4]`, NaN
 The meshes are the simulator's, not scans of the real objects (see the caveats), so expect some
 poor fits on objects whose shapes differ.
 
+**Missing masks.** IG's released cam2 masks miss some objects altogether (IG-10K: the bread of
+H46, the scanner of H27 in about half the episodes, a bowl of H22, the hamburger of H17, the
+bookshelf of H2). GroundingDINO grounds the prompts on the first frame only, so a miss there
+removes the object from the episode. Segment those datasets again on cam2 with a lower box
+threshold (masks go to `week4/perception/human_masks_cam2`, which `clips` reads first):
+
+```bash
+H=human_H46:human_H27:human_H22:human_H17:human_H2
+sbatch -J s4_mg2 --export=ALL,STAGE=maskgen,MG_KEY=observation.images.cam2,MG_HIDS=$H,MG_BOX_TH=0.25 qap/scripts/setup_week4.sbatch
+sbatch -J s4_mp2 --export=ALL,STAGE=maskpost,MG_KEY=observation.images.cam2,MG_HIDS=$H qap/scripts/setup_week4.sbatch
+```
+
+The maskgen log ends with the share of episodes in which each label was grounded. Then delete
+`clips/` and `poses/` files of those datasets and run `clips` and `pose` again (both skip the
+rest).
+
 ### 7. Tokens (`STAGE=tokens`)
 
 ```bash
