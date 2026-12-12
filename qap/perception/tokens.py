@@ -189,7 +189,7 @@ def main() -> None:
                    end_nearest_own_task=float(np.mean(acc["end"])) if acc["end"] else None,
                    start_nearest_own_task=float(np.mean(acc["start"])) if acc["start"] else None,
                    chance=1.0 / max(1, len(names)), tasks=names)
-    save_json(summary, perc_dir("tokens_summary.json"))
+    save_json(summary, perc_dir() / "tokens_summary.json")  # perc_dir() mkdirs its argument
     print(json.dumps(summary, indent=1))
 
 

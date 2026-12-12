@@ -473,6 +473,9 @@ Every method below prices steps with the same d_θ reach costs:
 
 Output: `week4/labels_{val,test}.json`. The log prints macro-F1 per method; `sap` must match Week
 3 (stage 1).
+The perceived taus are calibrated on the feasible calibration steps with a finite perceived cost;
+a step whose perceived goal set is empty (or unreachable) abstains. The first log line gives the
+share of such feasible steps per pool: it is the perception tier's false-abstention floor.
 
 ### 10a–10b. A better learned executor (`STAGE=gc_train`), chosen on calibration scenes
 
@@ -530,8 +533,17 @@ failures, and the planner's success is reported next to QAP's. Output:
 ```bash
 sbatch -J w4_st_act   --export=ALL,STAGE=state_train,KIND=act qap/scripts/week4.sbatch
 sbatch -J w4_st_act_e --export=ALL,STAGE=state_eval,KIND=act  qap/scripts/week4.sbatch
+sbatch -J w4_st_act_c --export=ALL,STAGE=state_calib,KIND=act qap/scripts/week4.sbatch   # calib scenes (table D)
 # the same with KIND=dp
 ```
+
+State ACT turned out to be a much stronger executor than gcact (it conditions on a whole
+demonstration, gcact on two subgoal states). So the table also scores every labelling method with
+the state ACT / DP rollouts as its executor: the method's labels decide which steps run, the
+per-scene rollout decides whether they succeed. `state_calib` adds their calibration-scene
+rollouts, so section D can choose among gcact, AWR, state ACT and state DP on calibration scenes
+only. A task with no recorded planner episode (unseen official tasks) gets its demonstration from
+a planner run on seeds 19000–19009, disjoint from the evaluation seeds.
 
 These are ACT (CVAE, chunk 16) and DP (IG's 1D UNet, DDPM 100 / DDIM 10) on the same object
 tokens as QAP. They are conditioned on 4 key states of a successful L0 planner episode of the
@@ -576,8 +588,11 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
 - **A. Multi-step val / test.** Each row is a labelling method, with macro-F1 and its 95% CI,
   realise-vs-abstain F1, and two executors:
   - planner: the Week 3 reference;
-  - learned: one row per executor that has rollouts (`awr`, `gcact`). The perceived rows use
-    their own tier.
+  - learned: one row per executor that has rollouts on the split (`awr`, `gcact`, `state ACT`,
+    `state DP`). For `awr` / `gcact` the perceived rows use their own tier's rollouts. State ACT /
+    DP have one rollout per scene, used under every method's labels; they are conditioned on a
+    planner demonstration of the task, so in the perceived rows only the labels come from the
+    human video.
 
   The outcome columns are intents achieved, wasted attempts, false abstention, faithfulness, and
   instances fully achieved. "missing" counts realised steps without a recorded rollout.
@@ -585,8 +600,9 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
 - **B. IG-Sub success per grade G0–G4**, plus G4 abstention (QAP abstains; the baselines cannot).
 - **C. Official seen / unseen.** QAP (oracle goal, per executor), the planner as reference, IG ×3
   and state ×2.
-- **D. Executor choice.** Oracle-tier success per grade on the calibration scenes, for each
-  executor run with `SPLITS=calib`, next to the planner.
+- **D. Executor choice.** Success per grade on the calibration scenes, for each executor run on
+  them (`SPLITS=calib` for gcact / AWR, `STAGE=state_calib` for state ACT / DP), next to the
+  planner.
 
 ---
 

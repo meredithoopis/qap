@@ -5,13 +5,16 @@
        planner  the scene's recorded planner attempt (Week 3 reference)
        learned  a learned executor's rollout (week4/exec/<tier>[_<tag>].json; perceived-intent
                 methods use their own tier's rollout for the step's clip, the others the oracle
-                tier), one row per executor: awr (Week 2 AWR) and gcact (qap.week4.gc_act)
+                tier), one row per executor: awr (Week 2 AWR) and gcact (qap.week4.gc_act);
+                state ACT / DP: their per-scene rollouts (conditioned on a planner demonstration
+                of the task, not on the method's subgoals) under the method's labels
      Realise-all baselines (IG ACT / DP / XSkill, state ACT / DP) never abstain: their labels are
      ORCA's (every step realised with the scene's category) and their outcomes their own rollouts
      in the step's scene (week4/baselines/<name>/igsub.json).
      Outcome metrics: intents achieved (/ feasible steps), wasted attempts (/ realised), false
      abstention (/ feasible), faithfulness (C steps achieved as C), instances fully achieved;
-     "missing" = realised steps without a recorded rollout (excluded, reported).
+     "missing" = realised steps without a recorded rollout (excluded from every rate, reported;
+     an executor with no rollout at all on a split gets no row, e.g. AWR run on calib only).
   B. IG-Sub per grade G0-G4: success rate per scene (the scenes of the val / test instances);
      G4 abstention = fraction of G4 steps QAP labels A (the others never abstain).
   C. Official IG lists (seen / unseen): mean success_once over env ids.
@@ -37,6 +40,9 @@ GRADES = ("G0", "G1", "G2", "G3", "G4")
 PERC_TIER = {"sap_perc_bank": "perceived_bank", "sap_perc_play": "perceived_play"}
 TIERS = ("oracle", "perceived_bank", "perceived_play")
 EXECUTORS = {"awr": "", "gcact": "gcact"}        # executor name -> output tag
+# demo-conditioned executors: one rollout per scene (week4/baselines/<name>/igsub.json), scored
+# under every labelling method's labels like the oracle-tier executors above
+STATE_EXECUTORS = {"state ACT": "state_act", "state DP": "state_dp"}
 
 
 def exec_file(tier: str, ex: str) -> Path:
@@ -75,21 +81,24 @@ def outcomes(inst: List[Dict], preds: Dict[str, List[str]], ok: Callable[[Dict],
     """Week 3's executor metrics with a pluggable per-step outcome (None = no rollout recorded)."""
     from qap.multistep.evaluate import resolve_capacity
 
-    feas = ach = real = wasted = c_gt = c_kept = fa = full = n_inst = missing = 0
+    feas = ach = real = wasted = c_gt = c_kept = fa = full = n_inst = missing = rolled = 0
     for x in inst:
         p = preds.get(x["id"])
         if p is None:
             continue
-        n_inst += 1
         gt = resolve_capacity(x, p)
-        used, ok_all = set(), True
+        used, ok_all, has_missing = set(), True, False
         for st, g, l in zip(x["steps"], gt, p):
             realised = l != "A"
             consumed = st.get("cap_id") in used
             o = ok(st) if realised else False
-            if realised and o is None:
+            if realised and o is None:       # no rollout recorded: excluded from every rate
                 missing += 1
-                o = False
+                has_missing = True
+                if st.get("cap_id"):
+                    used.add(st["cap_id"])
+                continue
+            rolled += realised
             success = realised and bool(o) and not consumed
             if realised and st.get("cap_id"):
                 used.add(st["cap_id"])
@@ -102,11 +111,13 @@ def outcomes(inst: List[Dict], preds: Dict[str, List[str]], ok: Callable[[Dict],
             c_kept += (g == "C") and (l == "C") and success
             if g != "A" and not success:
                 ok_all = False
-        full += ok_all
+        if not has_missing:                  # "fully achieved" only over instances with every rollout
+            n_inst += 1
+            full += ok_all
     nan = float("nan")
     return dict(intents_achieved=ach / feas if feas else nan, wasted_attempts=wasted / real if real else nan,
                 false_abstention=fa / feas if feas else nan, faithfulness=c_kept / c_gt if c_gt else nan,
-                instances_fully_achieved=full / n_inst if n_inst else nan, missing=missing)
+                instances_fully_achieved=full / n_inst if n_inst else nan, missing=missing, rolled=rolled)
 
 
 def lookup(table: Dict, key: str) -> Optional[bool]:
@@ -122,6 +133,11 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
         return None
     inst, L = load_json(ip), load_json(lp)["labels"]
     ex = {(t, e): (load_json(exec_file(t, e)) if exec_file(t, e).exists() else {}) for t in TIERS for e in EXECUTORS}
+    st_tabs = {}
+    for title, name in STATE_EXECUTORS.items():
+        p = sub("week4", "baselines", name) / "igsub.json"
+        if p.exists():
+            st_tabs[title] = load_json(p)
     rows = {}
     for m, preds in L.items():
         gt, pr = flat(inst, preds)
@@ -132,7 +148,13 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
         for e in EXECUTORS:
             tab = ex[(tier, e)]
             if tab:
-                learned[e] = outcomes(inst, preds, lambda st, t=tab, kf=key: lookup(t, kf(st)))
+                o = outcomes(inst, preds, lambda st, t=tab, kf=key: lookup(t, kf(st)))
+                if o["rolled"] or not o["missing"]:  # skip an executor with no rollout on this split
+                    learned[e] = o
+        for title, tab in st_tabs.items():           # same per-scene rollout for every tier and clip
+            o = outcomes(inst, preds, lambda st, t=tab: lookup(t, scene_key(st)))
+            if o["rolled"] or not o["missing"]:
+                learned[title] = o
         rows[m] = dict(name=NAMES.get(m, m), macro_f1=f["macro_f1"], accuracy=f["accuracy"],
                        macro_f1_ci=bootstrap(inst, preds, n=boot) if boot else None,
                        realise_f1=f1_scores(realise(gt), realise(pr), classes=("R", "A"))["macro_f1"],
@@ -294,7 +316,8 @@ def markdown(res: Dict) -> str:
         for src, row in cal.items():
             L.append(f"| {src} | " + " | ".join(f"{_f(row[g]['success'])} ({row[g]['n']}/{row[g]['n_scenes']})"
                                                 for g in GRADES) + " |")
-        L.append("")
+        L += ["", "state ACT / DP are conditioned on a planner demonstration of the task (robot side), "
+              "QAP's own executors on its chosen subgoals (w, g).", ""]
     return "\n".join(L)
 
 
@@ -309,7 +332,8 @@ def main() -> None:
     # executor choice: oracle-tier success on the calibration scenes only (never on val / test)
     cal = per_grade(["calib"])["success"]
     res["executor_choice_calib"] = {k: v for k, v in cal.items()
-                                    if k == "planner (reference)" or (k.startswith("QAP ") and k.endswith("(oracle)"))}
+                                    if k == "planner (reference)" or k in STATE_EXECUTORS
+                                    or (k.startswith("QAP ") and k.endswith("(oracle)"))}
     save_json(res, sub("week4") / "results.json")
     md = markdown(res)
     Path(sub("week4") / "RESULTS.md").write_text(md, encoding="utf-8")

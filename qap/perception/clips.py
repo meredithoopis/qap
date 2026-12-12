@@ -89,10 +89,14 @@ def label_to_object(labels: Dict[int, str], objects: List[Dict]) -> Dict[int, in
         l = lab.strip().lower()
         hit = [i for i, o in enumerate(objects) if o["label"].strip().lower() == l]
         if not hit:
+            # GroundingDINO sometimes returns a fragment of the prompt ("cyan", "small"): a fragment
+            # that fits several objects equally well is ambiguous and is left out
             lw = set(words(lab))
             sc = [(len(lw & set(words(o["label"]))), i) for i, o in enumerate(objects)]
             sc = [s for s in sc if s[0] > 0]
-            hit = [max(sc)[1]] if sc else []
+            best = max((s[0] for s in sc), default=0)
+            top = [i for s, i in sc if s == best]
+            hit = top if len(top) == 1 else []
         if hit:
             out[mid] = hit[0]
     return out

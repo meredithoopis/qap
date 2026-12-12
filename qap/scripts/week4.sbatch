@@ -24,6 +24,7 @@
 #   baselines
 #     sbatch -J w4_st_act    --export=ALL,STAGE=state_train,KIND=act   qap/scripts/week4.sbatch
 #     sbatch -J w4_st_act_e  --export=ALL,STAGE=state_eval,KIND=act    qap/scripts/week4.sbatch
+#     sbatch -J w4_st_act_c  --export=ALL,STAGE=state_calib,KIND=act   qap/scripts/week4.sbatch   # executor choice (D)
 #     (same with KIND=dp)
 #     sbatch -J w4_ig_act    --export=ALL,STAGE=ig_train,METHOD=act    qap/scripts/week4.sbatch   # resumable
 #     sbatch -J w4_ig_act_s  --export=ALL,STAGE=ig_igsub,METHOD=act    qap/scripts/week4.sbatch
@@ -200,6 +201,9 @@ case "$STAGE" in
     need "$R/state_${KIND}/policy.pt"
     python -m qap.week4.state_bc rollout --kind "$KIND" --mode igsub --procs "$PROCS" --device cpu
     python -m qap.week4.state_bc rollout --kind "$KIND" --mode official --procs "$PROCS" --device cpu ;;
+  state_calib) # 4.9c: their rollouts on the calibration scenes (executor choice, table section D)
+    need "$R/state_${KIND}/policy.pt"
+    python -m qap.week4.state_bc rollout --kind "$KIND" --mode igsub --splits calib --procs "$PROCS" --device cpu ;;
   ig_train)   # 4.10a: IG ACT / DP / XSkill on the 45-task corpus (resumes after a kill)
     need_gpu
     case "$METHOD" in

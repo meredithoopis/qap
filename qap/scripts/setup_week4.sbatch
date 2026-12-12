@@ -192,10 +192,14 @@ PY
     [[ -n "${MG_HIDS:-}" ]] && hids=${MG_HIDS//:/,}
     resume=""; [[ -d "$MASK_OUT" ]] && resume="--resume"
     echo "maskpost: $KEY masks of $hids -> $MASK_OUT"
-    # episodes without masks (not used by any instance) get all-zero mask videos
+    # episodes without masks (not used by any instance) get all-zero mask videos.
+    # --no-skip-existing-mask-videos: the copied datasets already hold IG's released *_mask videos;
+    # by default the script keeps an existing video and only rewrites global.json, so the old masks
+    # would be read with the new label ids
     python "$MG/postprocess_maskgen_whole_to_lerobot.py" --source-root "$QAP_HUMAN_ROOT" \
       --mask-root "$MASKGEN_OUT" --output-root "$MASK_OUT" --mode batch --task-ids "$hids" \
-      --copy-selected-tasks-only --video-keys "$KEY" --missing-policy zero --save-label-map $resume
+      --copy-selected-tasks-only --video-keys "$KEY" --missing-policy zero --save-label-map \
+      --no-skip-existing-mask-videos $resume
     ls "$MASK_OUT"/*/meta/mask_labels/*/${KEY}_mask/global.json
     for g in "$MASK_OUT"/*/meta/mask_labels/*/${KEY}_mask/global.json; do echo "$g: $(tr -d '\n ' < "$g")"; done ;;
 

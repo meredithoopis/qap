@@ -5,6 +5,8 @@ differ only in how they align the demonstration with the robot's options:
   sap              QAP: SAP with conformal tau and capacities, oracle intent        (Week 3 method)
   sap_perc_bank    QAP with perceived intent, candidate pool "bank"  (week4/perceived.py)
   sap_perc_play    QAP with perceived intent, candidate pool "play"
+                   (perceived tau: calibrated on the feasible calib steps with a finite perceived
+                   cost; a step whose perceived goal set is empty or unreachable abstains)
   orca_chain       ORCA ordered coverage, no drops: every step realised
   dropdtw_dtheta   Drop-DTW with d_theta costs and a percentile drop price (tuned on calib)
   pot              unordered partial OT (Chapel et al., 2020; POT's ot.partial): steps -> affordances
@@ -232,8 +234,15 @@ def main() -> None:
         if not sc:
             continue
         s_, f_ = np.array([a for a, _ in sc]), np.array([b for _, b in sc], bool)
-        perc[pool] = (pc, conformal_tau(s_[f_], args.alpha))
+        # An infinite perceived cost mostly means perception chose no goal (empty G_j), not that the
+        # step is infeasible. Kept in, they push tau to inf whenever more than alpha of the feasible
+        # steps have one, and an infinite abstention price then turns every instance holding such a
+        # step into all-A. So tau is calibrated on the finite ones: the guarantee holds for steps with
+        # a perceived goal set, and the rest abstain (their share is reported).
+        fin_ = np.isfinite(s_)
+        perc[pool] = (pc, conformal_tau(s_[f_ & fin_], args.alpha))
         info["tau"][f"sap_perc_{pool}"] = perc[pool][1]
+        info[f"perc_{pool}_infinite_feasible_calib"] = float((~fin_[f_]).mean()) if f_.any() else None
         info[f"perc_{pool}_coverage_calib"] = len(sc) / sum(len(x["steps"]) for x in inst["calib"])
     # alignment variants: drop price / mass tuned on calib
     Rc = step_reach(inst["calib"], oracle_reach)
@@ -242,7 +251,9 @@ def main() -> None:
     price = tune(grid_p, lambda p: run_dropdtw_dtheta(inst["calib"], Rc, p), inst["calib"])
     frac = tune([round(0.1 * i, 1) for i in range(1, 11)], lambda f: run_pot(inst["calib"], Rc, f), inst["calib"])
     info["tuned"] = dict(dropdtw_dtheta_price=price, pot_mass_fraction=frac)
-    print(f"tau[sap] = {tau:.2f}; perceived taus {({k: round(v[1], 2) for k, v in perc.items()})}; "
+    print(f"tau[sap] = {tau:.2f}; perceived taus {({k: round(v[1], 2) for k, v in perc.items()})} "
+          f"(share of feasible calib steps with no finite perceived cost: "
+          f"{({k: info[f'perc_{k}_infinite_feasible_calib'] for k in perc})}); "
           f"Drop-DTW price {price:.2f}; POT mass fraction {frac}")
     for split in ("val", "test"):
         I = inst[split]

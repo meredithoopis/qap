@@ -13,7 +13,12 @@ a chunk is queried every --exec-horizon steps. They never abstain.
 
     python -m qap.week4.state_bc train   --kind act|dp [--steps 100000]
     python -m qap.week4.state_bc rollout --kind act|dp --mode igsub|official [--procs 15]
+    python -m qap.week4.state_bc rollout --kind act|dp --mode igsub --splits calib   # executor choice
 Output: runs/state_<kind>/policy.pt ; week4/baselines/state_<kind>/{igsub,official}.json
+(igsub.json holds one rollout per scene; the table also uses it as an executor for every
+labelling method: the method's labels decide which steps run, this rollout decides their outcome.
+A task without a recorded planner episode gets its demonstration from a planner run on seeds
+19000-19009.)
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ import time
 import traceback
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -255,29 +260,66 @@ def train(args) -> None:
 
 
 # --------------------------------------------------------------------- rollouts
-def demo_states(task: str, n: int = 1) -> List[Dict[str, np.ndarray]]:
-    """Key states of the first n successful L0 planner episodes of a task (the demonstration)."""
+def demo_states(task: str, n: int = 1, level: Optional[str] = None) -> List[Dict[str, np.ndarray]]:
+    """Key states of the first n successful recorded planner episodes of a task (the demonstration).
+    Looks in L0 first, then the episode's own level, then any other recorded level."""
     from qap.state.categories import CategoryVocab
 
     vocab = CategoryVocab()
     out = []
-    d = episodes_dir("mp") / task / "L0"
-    for f in sorted(iter_episode_files(d)) if d.exists() else []:
-        side = f.with_suffix(".json")
-        meta = json.load(open(side, encoding="utf-8")) if side.exists() else {}
-        if not meta.get("final_success", True):
-            continue
-        with np.load(f) as z:
-            T = z["robot"].shape[0]
-            k = np.round(np.linspace(0, 1, K_DEMO) * (T - 1)).astype(np.int64)
-            names = meta.get("obj_categories")
-            cat = np.array([vocab.id(x) for x in names], np.int64) if names else z["obj_cat"].astype(np.int64)
-            out.append(dict(robot=z["robot"][k], obj=z["obj"][k], events=z["events"][k].astype(np.float32), cat=cat))
-        if len(out) >= n:
-            break
+    root = episodes_dir("mp") / task
+    levels = ["L0"] + ([level] if level and level != "L0" else [])
+    levels += sorted(p.name for p in root.iterdir() if p.is_dir() and p.name not in levels) if root.exists() else []
+    for lv in levels:
+        d = root / lv
+        for f in sorted(iter_episode_files(d)) if d.exists() else []:
+            side = f.with_suffix(".json")
+            meta = json.load(open(side, encoding="utf-8")) if side.exists() else {}
+            if not meta.get("final_success", True):
+                continue
+            with np.load(f) as z:
+                T = z["robot"].shape[0]
+                k = np.round(np.linspace(0, 1, K_DEMO) * (T - 1)).astype(np.int64)
+                names = meta.get("obj_categories")
+                cat = np.array([vocab.id(x) for x in names], np.int64) if names else z["obj_cat"].astype(np.int64)
+                out.append(dict(robot=z["robot"][k], obj=z["obj"][k], events=z["events"][k].astype(np.float32), cat=cat))
+            if len(out) >= n:
+                return out
     if not out:
-        raise RuntimeError(f"no successful L0 planner episode of {task} for the demonstration")
+        raise RuntimeError(f"no successful recorded planner episode of {task} for the demonstration")
     return out
+
+
+def planner_demo(task: str, level: str, seeds=range(19000, 19010)) -> Dict[str, np.ndarray]:
+    """Fallback demonstration for a task with no recorded planner episode (e.g. an unseen official
+    task): solve it with the planner on seeds disjoint from the evaluation seeds (20000+) and keep
+    K_DEMO key states of the first success."""
+    from qap.common.envs import make_env, mp_solution
+    from qap.common.timeout import time_limit, trial_timeout
+    from qap.state.recorder import StateRecorder
+
+    env = make_env(task, level)
+    solve = mp_solution(task, level)
+    rec = StateRecorder(env, task=task, level=level, sim_state_every=1000000)
+    try:
+        for seed in seeds:
+            try:
+                with time_limit(trial_timeout()):
+                    left, right = solve(rec, seed=seed, debug=False, vis=False)
+                ok = bool(rec.unwrapped.evaluate()["success"].reshape(-1)[0].item()) \
+                    and not (isinstance(left, int) or isinstance(right, int))
+            except Exception:
+                ok = False
+            arr = rec.episode_arrays()
+            rec.flush(Path("."), {}, save=False)
+            if ok and arr:
+                T = arr["robot"].shape[0]
+                k = np.round(np.linspace(0, 1, K_DEMO) * (T - 1)).astype(np.int64)
+                return dict(robot=arr["robot"][k], obj=arr["obj"][k], events=arr["events"][k].astype(np.float32),
+                            cat=arr["obj_cat"].astype(np.int64))
+    finally:
+        env.close()
+    raise RuntimeError(f"the planner solved none of seeds {seeds.start}-{seeds.stop - 1} of {task} {level}")
 
 
 def rollout_scene(model, make, task: str, seeds: List[int], demo: Dict, budget: int, exec_h: int, device) -> Dict:
@@ -324,7 +366,15 @@ def _job(job):
     from qap.scenes.graded import make_graded_env
 
     model = load_model(runs_dir(f"state_{kind}") / "policy.pt", device)
-    demo = demo_states(task)[0]
+    try:
+        try:
+            demo = demo_states(task, level=None if mode == "igsub" else where)[0]
+        except RuntimeError:
+            if mode == "igsub":
+                raise
+            demo = planner_demo(task, where)        # unseen official task: no recorded episode
+    except Exception as e:
+        return mode, task, where, {s: dict(error=f"no demonstration: {type(e).__name__}: {e}") for s in seeds}
     if mode == "igsub":
         def make():
             env, _, spec = make_graded_env(task, where)
@@ -368,15 +418,15 @@ def rollout(args) -> None:
     done = load_json(out_p) if out_p.exists() else {}
     jobs = []
     if args.mode == "igsub":
-        for tg, seeds in sorted(igsub_scenes().items()):
+        for tg, seeds in sorted(igsub_scenes(tuple(args.splits)).items()):
             task, grade = tg.split("/")
-            todo = [s for s in seeds if f"{tg}/s{s}" not in done]
+            todo = [s for s in seeds if "success" not in done.get(f"{tg}/s{s}", {})]   # new or errored
             for i in range(0, len(todo), args.chunk):
                 jobs.append((args.kind, "igsub", task, grade, todo[i:i + args.chunk], args.budget, args.exec_horizon, args.device))
     else:
         for split, level, task, env_id in official_envs(args.lists):
-            if env_id in done:
-                continue
+            if env_id in done and not any("error" in e for e in done[env_id]["episodes"]):
+                continue                                                # finished without errors
             jobs.append((args.kind, "official", task, level,
                          list(range(args.official_seed0, args.official_seed0 + args.episodes)), args.budget,
                          args.exec_horizon, args.device))
@@ -408,6 +458,8 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=10_000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--mode", choices=["igsub", "official"], default="igsub")
+    ap.add_argument("--splits", nargs="+", default=["val", "test"],
+                    help="igsub: instance splits whose scenes to roll out (calib = executor choice, table D)")
     ap.add_argument("--lists", nargs="+", default=["seen_5tasks_env_list.txt", "unseen_5tasks_env_list.txt"])
     ap.add_argument("--episodes", type=int, default=10, help="official: episodes per env (IG uses 10)")
     ap.add_argument("--official-seed0", type=int, default=20000)
