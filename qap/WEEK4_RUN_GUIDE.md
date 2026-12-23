@@ -332,6 +332,8 @@ other values with `--export=ALL,STAGE=pose,FP_ENV=…,FP_ROOT=…`).
 | 11 | QAP on the official lists | `STAGE=official,EXECUTOR=...` | renderer | Week 2 AWR or 10a | ~2 h |
 | 12 | state ACT / DP: train, then roll out | `STAGE=state_train` / `state_eval`, `KIND=act|dp` | yes / renderer | Week 1–2 episodes | ~3 h + ~2 h each |
 | 13 | IG ACT / DP / XSkill: train, IG-Sub, official | `STAGE=ig_train` / `ig_igsub` / `ig_official`, `METHOD=act|dp|xskill` | yes | IG data | training: hours to a day each |
+| 13b | RHyME: pairing + stage 2, IG-Sub, official | same stages, `METHOD=rhyme` | yes | 13 (XSkill stage 1) | pairing a few h; stage 2 ~1 day per epoch |
+| 13c | ZILOT: train, then plan with oracle / naive goals | `STAGE=zilot_train` / `zilot_eval`, `MAPPING=oracle|naive` | yes | Week 1 episodes; naive: perception tokens | ~6–10 h train; ~6 h per mapping |
 | 14 | main table | `STAGE=table` | no¹ | any subset of the above | < 1 min |
 
 ¹ CPU work. Add `--gres=none` to `sbatch` if a GPU is hard to get.
@@ -577,6 +579,97 @@ sbatch -J w4_ig_act_o --export=ALL,STAGE=ig_official,METHOD=act qap/scripts/week
   shader (`SHADER=default`, because rt-fast needs OptiX). Output:
   `week4/baselines/ig_<method>/official/*.json`.
 
+### 13b. RHyME (`METHOD=rhyme`)
+
+```bash
+sbatch -J w4_rhyme   --mem=256G --export=ALL,STAGE=ig_train,METHOD=rhyme,XS_WORKERS=15,XS_EPOCHS=2,XS_STEPS=<XSkill's last step> qap/scripts/week4.sbatch
+sbatch -J w4_rhyme_s --export=ALL,STAGE=ig_igsub,METHOD=rhyme    qap/scripts/week4.sbatch
+sbatch -J w4_rhyme_o --export=ALL,STAGE=ig_official,METHOD=rhyme qap/scripts/week4.sbatch
+```
+
+RHyME (Kedia et al.) is XSkill whose conditioning comes from automatic retrieval instead of
+task-labelled pairs. It needs XSkill's stage-1 encoder, so run it after step 13 with
+`METHOD=xskill` has finished stage 1.
+
+- **Pairing** (`qap/week4/rhyme_pair.py`, the first part of `ig_train`):
+  - It embeds every human training clip of the 45 tasks with the frozen stage-1 encoder, using
+    30 frames spread evenly over the clip: `pairs/library.pt`.
+  - It cuts each sim training episode into 4 equal chunks, with 30 evenly spread frames per chunk.
+  - For each chunk it retrieves the library clip with the smallest OT distance: cost 1 − cosine,
+    RHyME's Sinkhorn with eps 0.05 and 3 iterations. Task labels are not used.
+  - It stitches the 4 retrieved clips into a (120, 256) "imagined" demonstration and also keeps
+    the episode's own (120, 256) embedding: one `pairs/<repo>.pt` file per repo.
+  - It writes `pairs/summary.json`, whose `same_task_rate` (with `chance_rate` beside it) is
+    the share of chunks that retrieved a clip of the episode's own task. This is a diagnostic only.
+  - It is resumable per repo. Once `summary.json` exists, the pairing step is skipped.
+- **Stage 2:** IG's XSkill stage 2 with `rhyme_pairs=<pairs dir>` and
+  `rhyme_paired_percent=$RHYME_PCT` (default 0.5).
+  - That share of episodes is conditioned on its imagined demonstration and the rest on its own
+    embedding, which is RHyME's hybrid dataset.
+  - Human videos are not decoded, so it loads faster than XSkill.
+  - Everything else is identical to XSkill: the same encoder, data, schedule and `XS_EPOCHS`. It
+    writes to `week4/baselines/ig_rhyme/train/` and resumes from `last.pt` like XSkill.
+- **Evaluation:** the same evaluator and flags as XSkill (`eval_xskill.py`). The policy sees the
+  task's human video at test time. Output: `week4/baselines/ig_rhyme/{igsub.json,official/}`.
+  It appears in the table as "RHyME (IG data, XSkill encoder)".
+- **Table notes:**
+  - Its encoder is our XSkill stage 1 (5 effective epochs, because of IG's LR-schedule bug).
+  - Stage 2 of XSkill was stopped early (compute). `last.pt` (written every 2000 steps) is then
+    evaluated with its EMA weights. Report the step as a share of IG's 10 epochs = 237,460 steps,
+    and note that the learning rate (cosine over `XS_EPOCHS`) had not finished decaying.
+  - `XS_STEPS` stops RHyME at the same step of the same schedule, so the two compare fairly.
+  - The library is IG's human training clips, and chunks are subsampled to 30 frames, as IG's
+    stage 2 does, rather than embedded at every frame.
+
+### 13c. ZILOT (`STAGE=zilot_train`, `zilot_eval`)
+
+```bash
+sbatch -J w4_zilot   --export=ALL,STAGE=zilot_train               qap/scripts/week4.sbatch   # resumable
+sbatch -J w4_zilot_o --export=ALL,STAGE=zilot_eval,MAPPING=oracle qap/scripts/week4.sbatch
+sbatch -J w4_zilot_n --export=ALL,STAGE=zilot_eval,MAPPING=naive  qap/scripts/week4.sbatch
+```
+
+ZILOT (Rupf et al., 2024) plans with a goal-conditioned world model so that the visited states
+match a goal sequence under optimal transport. The model and planner are ported from
+martius-lab/zilot (MIT) into `qap/week4/zilot_model.py` with ZILOT's settings. The data,
+spaces and goal mappings are in `qap/week4/zilot.py`.
+
+- **Spaces:**
+  - Observation: the flattened object-centric state, 444 dimensions.
+  - Goal space: xyz and open fraction of each of the 16 slots, plus the event bits, 76 dimensions.
+  - Actions: one decision every 4 control steps (125 per 500-step episode). Each is the
+    joint-target change scaled into [-1, 1] by the data's 99.5th percentile, plus the gripper.
+- **Training** (`zilot_train`, `ZILOT_STEPS`, default 300k versus ZILOT's 1M):
+  - Reward-free, on planner, play and graded episodes, with held-out scenes excluded.
+  - Hindsight goals: 60% future, 20% next state, 20% random.
+  - Reward −1 per decision until the goal is reached, value scale 125.
+  - Output: `runs/zilot/model.pt`, saved every 10k steps; a rerun resumes from it.
+  - `log.jsonl` holds the losses; `td_mean` should settle between −125 and 0.
+- **Planning:** iCEM (horizon 16, population 512, 4 iterations) maximises −OT between the
+  visited and predicted states and the goals. The cost is clip(−V / 125, 0, 1); Sinkhorn uses
+  eps 0.02 and 500 iterations. It re-plans at every decision and stops when `evaluate()`
+  reports success.
+- **Goals:** 16 goal-space states, the first being the start.
+  - `oracle`: the IG motion planner run on the evaluation scene itself, outcome-blind and cached
+    in `zilot_oracle/goals/`. This is ZILOT's "oracle": the expert trajectory in the agent's own
+    goal space.
+  - `naive`: the clip's perceived object tokens used as they are. Human slots are matched to
+    scene slots by category, unmatched slots keep their reset pose, and events are 0. It runs on
+    IG-Sub only, because the official test clips have no perceived tokens.
+  - A scene used by several instance steps uses the clip of the first step, so each baseline has
+    one rollout per scene.
+- **Output:** `week4/baselines/zilot_{oracle,naive}/igsub.json` (oracle also `official.json`).
+  The fields are `success`, `steps`, `goal_frac` (ZILOT's share of goals reached in order;
+  reached means every moving slot is within 5 cm and its open fraction within 0.25), and
+  `planner_success` or `clip`. In the table the rows are "ZILOT (oracle goals)" and
+  "ZILOT (naive goals)", used like the other realise-all baselines.
+- **Table notes:**
+  - Trained for 300k steps instead of 1M.
+  - Decisions every 4 control steps.
+  - The oracle goals come from the planner, so an oracle row on a scene where the planner fails
+    (for example G4) follows a failed trajectory.
+  - Naive goals carry no event bits, so pouring-type steps cannot be specified by them.
+
 ### 14. Table (`STAGE=table`)
 
 ```bash
@@ -596,7 +689,7 @@ This writes `week4/RESULTS.md` and `week4/results.json`. Missing pieces are left
 
   The outcome columns are intents achieved, wasted attempts, false abstention, faithfulness, and
   instances fully achieved. "missing" counts realised steps without a recorded rollout.
-  Realise-all baselines (IG ×3, state ×2) use ORCA's labels with their own rollouts.
+  Realise-all baselines (IG ×3, RHyME, state ×2, ZILOT ×2) use ORCA's labels with their own rollouts.
 - **B. IG-Sub success per grade G0–G4**, plus G4 abstention (QAP abstains; the baselines cannot).
 - **C. Official seen / unseen.** QAP (oracle goal, per executor), the planner as reference, IG ×3
   and state ×2.
@@ -651,7 +744,9 @@ costs_perceived_{bank,play}/<task>/<grade>/s<seed>__<clip>.npz, summary.json
 labels_{val,test}.json        exec/{oracle,perceived_bank,perceived_play}[_gcact].json
 baselines/qap_oracle[_gcact]/official.json        (+ $QAP_DATA_ROOT/runs/gc_act/policy.pt)
 baselines/state_{act,dp}/{igsub,official}.json            (+ $QAP_DATA_ROOT/runs/state_{act,dp}/)
-baselines/ig_{act,dp,xskill}/{igsub.json,official/,raw/,te_cache/}   baselines/ig_configs/
+baselines/ig_{act,dp,xskill,rhyme}/{igsub.json,official/,raw/,te_cache/}   baselines/ig_configs/
+baselines/ig_rhyme/pairs/{library.pt,<repo>.pt,<repo>.json,summary.json}   baselines/ig_rhyme/train/
+baselines/zilot_{oracle,naive}/{igsub,official}.json   baselines/zilot_oracle/goals/   (+ $QAP_DATA_ROOT/runs/zilot/)
 RESULTS.md, results.json
 ```
 

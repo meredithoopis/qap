@@ -858,7 +858,9 @@ class HumanVideoDataset(Dataset):
     def __len__(self) -> int:
         return self.num_videos
 
-    def _get_target_item(self, task_name: str, task_idx: int = None) -> Dict[str, Any]:
+    def _get_target_item(self, task_name: str, task_idx: int = None,
+                         episode_idx: int = None) -> Dict[str, Any]:
+        # QAP: episode_idx (default None = random, as before) lets qap.week4.rhyme_pair embed every clip
         if task_idx is None:
             task_idx = self.task_name_to_idx[task_name]
 
@@ -867,7 +869,8 @@ class HumanVideoDataset(Dataset):
         repo_path = Path(repo_info['repo_path'])
         num_episodes = repo_info['num_episodes']
 
-        episode_idx = random.randint(0, num_episodes - 1)
+        if episode_idx is None:
+            episode_idx = random.randint(0, num_episodes - 1)
 
         if self.vla:
             ret_dict = {

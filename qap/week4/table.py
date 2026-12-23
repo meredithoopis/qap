@@ -54,7 +54,9 @@ def official_file(ex: str) -> Path:
     tag = EXECUTORS[ex]
     return sub("week4", "baselines", f"qap_oracle_{tag}" if tag else "qap_oracle") / "official.json"
 REALISE_ALL = {"ig_act": "IG ACT/DINOv2", "ig_dp": "IG DP/DINOv2", "ig_xskill": "IG XSkill",
-               "state_act": "state ACT", "state_dp": "state DP"}
+               "ig_rhyme": "RHyME (IG data, XSkill encoder)",
+               "state_act": "state ACT", "state_dp": "state DP",
+               "zilot_oracle": "ZILOT (oracle goals)", "zilot_naive": "ZILOT (naive goals)"}
 NAMES = {"sap": "QAP (oracle intent)", "sap_perc_bank": "QAP (perceived, bank)",
          "sap_perc_play": "QAP (perceived, play)", "orca_chain": "ORCA chain (no drops)",
          "dropdtw_dtheta": "Drop-DTW (d_theta, percentile)", "pot": "Partial OT (unordered)",
@@ -250,11 +252,11 @@ def official(lists: List[str]) -> Dict:
                                              if v.get("success") is not None}
         sources.setdefault("planner (reference)", {e: v["planner_success"] for e, v in load_json(p).items()
                                                    if v.get("planner_success") is not None})
-    for name in ("ig_act", "ig_dp", "ig_xskill"):
+    for name in ("ig_act", "ig_dp", "ig_xskill", "ig_rhyme"):
         r = ig_official(name)
         if r:
             sources[REALISE_ALL[name]] = r
-    for name in ("state_act", "state_dp"):
+    for name in ("state_act", "state_dp", "zilot_oracle"):
         q = sub("week4", "baselines", name) / "official.json"
         if q.exists():
             sources[REALISE_ALL[name]] = {e: v["success"] for e, v in load_json(q).items() if "success" in v}

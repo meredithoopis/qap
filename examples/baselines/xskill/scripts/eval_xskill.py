@@ -814,6 +814,16 @@ def load_agent_from_checkpoint(checkpoint_path: str, hydra_config_path: str, arg
     else:
         state_dict = ckpt
     nets.load_state_dict(state_dict)
+    if isinstance(ckpt, dict) and "nets" in ckpt and ckpt.get("ema"):
+        # QAP: a rolling training checkpoint (last.pt of a run stopped mid-epoch) keeps the EMA
+        # weights apart; evaluate those, as for ema_epoch_*.pt. Same order as nets.parameters().
+        params, shadow = list(nets.parameters()), ckpt["ema"]["shadow_params"]
+        if len(params) != len(shadow) or any(p.shape != s.shape for p, s in zip(params, shadow)):
+            raise RuntimeError("EMA weights in the checkpoint do not match the networks")
+        with torch.no_grad():
+            for p, s in zip(params, shadow):
+                p.copy_(s)
+        print(f"  Using the EMA weights at global_step={ckpt.get('global_step')}")
     nets.to(device)
     nets.eval()
     print("  Stage2 networks loaded")

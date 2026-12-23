@@ -1082,6 +1082,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx) -> dict:
         # Ensure dataset is loaded when we actually need to read from it
         self._ensure_hf_dataset_loaded()
+        if isinstance(idx, np.integer):  # QAP: newer `datasets` rejects numpy ints (XSkill stage 2 passes them)
+            idx = int(idx)
         item = self.hf_dataset[idx]
         ep_idx = item["episode_index"].item()
         # Use the absolute index from the dataset for delta timestamp calculations

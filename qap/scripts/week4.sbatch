@@ -29,7 +29,10 @@
 #     sbatch -J w4_ig_act    --export=ALL,STAGE=ig_train,METHOD=act    qap/scripts/week4.sbatch   # resumable
 #     sbatch -J w4_ig_act_s  --export=ALL,STAGE=ig_igsub,METHOD=act    qap/scripts/week4.sbatch
 #     sbatch -J w4_ig_act_o  --export=ALL,STAGE=ig_official,METHOD=act qap/scripts/week4.sbatch
-#     (same with METHOD=dp and METHOD=xskill)
+#     (same with METHOD=dp and METHOD=xskill; METHOD=rhyme after xskill: it reuses XSkill's stage 1)
+#     sbatch -J w4_zilot     --export=ALL,STAGE=zilot_train                qap/scripts/week4.sbatch   # resumable
+#     sbatch -J w4_zilot_o   --export=ALL,STAGE=zilot_eval,MAPPING=oracle  qap/scripts/week4.sbatch   # IG-Sub + official
+#     sbatch -J w4_zilot_n   --export=ALL,STAGE=zilot_eval,MAPPING=naive   qap/scripts/week4.sbatch   # IG-Sub only
 #   table (CPU)
 #     sbatch -J w4_table     --export=ALL,STAGE=table --gres=none qap/scripts/week4.sbatch
 #
@@ -70,6 +73,11 @@ KIND=${KIND:-act}                              # state_*: act | dp
 METHOD=${METHOD:-act}                          # ig_*: act | dp | xskill
 BACKBONE=${BACKBONE:-dinov2_vitl14}
 IG_EPOCHS=${IG_EPOCHS:-10}                     # IG's reference runs use 10 epochs
+IG_KEEP=${IG_KEEP:-2}                          # ig_train keeps only this many newest epoch_*.pt (shared disk)
+IG_WORKERS=${IG_WORKERS:-$PROCS}             # ig_train data-loader workers (ACT's default 0 = main process, ~1 it/s)
+XS_WORKERS=${XS_WORKERS:-2}                    # XSkill loader workers. Stage 1: a batch is ~14 GB in float32, use 6 with --mem=256G. Stage 2 is loader-bound at ~6 GB per worker: use 15
+XS_EPOCHS=${XS_EPOCHS:-10}                     # XSkill stage-2 epochs (IG default 10; one epoch = 23,746 batches)
+XS_STEPS=${XS_STEPS:-null}                     # stop XSkill / RHyME stage 2 at this step (LR schedule still spans XS_EPOCHS)
 SHADER=${SHADER:-default}                      # rt-fast needs OptiX
 FP_ENV=${FP_ENV:-foundationpose}               # conda env of FoundationPose
 FP_ROOT=${FP_ROOT:-$HOME/FoundationPose}       # FoundationPose checkout (weights/ inside)
@@ -111,7 +119,11 @@ ig_common="--human-root $QAP_HUMAN_ROOT --sim-root $SIM_ROOT \
 ig_ckpt() {   # newest checkpoint of $METHOD (empty if none)
   case "$METHOD" in
     act|dp) ls -td runs/qap_w4_${METHOD}-*/checkpoints/final_model.pt 2>/dev/null | head -1 || true ;;
-    xskill) ls -t "$XS"/xskill/experiment/transfer/ckpt_*.pt 2>/dev/null | head -1 || true ;;
+    # stage 2 writes ema_epoch_NNNN.pt (EMA weights, what IG evaluates) after every epoch and
+    # last.pt every 2000 steps; last.pt is the newest when a run was stopped mid-epoch
+    # (eval_xskill.py then takes its EMA weights). Older IG versions wrote ckpt_<epoch>.pt
+    xskill) ls -t "$XS"/xskill/experiment/transfer/{ema_epoch_*,ckpt_*,last}.pt 2>/dev/null | head -1 || true ;;
+    rhyme)  ls -t "$RH"/xskill/experiment/transfer/{ema_epoch_*,last}.pt 2>/dev/null | head -1 || true ;;
   esac
 }
 need_ckpt() { [[ -n "$(ig_ckpt)" ]] || { echo "no $METHOD checkpoint: run STAGE=ig_train,METHOD=$METHOD first"; exit 1; }; }
@@ -131,12 +143,20 @@ ig_eval_args() {   # $1 = human config, $2 = sim config
       --action-dim 16 --state-dim 18 --obs-horizon 1 --pred-horizon 16 --obs-latent-dim 256 \
       --task-latent-dim 256 --num-diffusion-iters 100 --use-ddim --num-ddim-steps 10 \
       --control-mode pd_joint_pos --obs-mode rgb --shader $SHADER" ;;
-    xskill) local T=$XS/xskill/experiment/transfer
+    xskill|rhyme) local T=$XS/xskill/experiment/transfer
+      [[ $METHOD == rhyme ]] && T=$RH/xskill/experiment/transfer
       echo "--checkpoint $(ig_ckpt) --hydra-config $T/hydra_config.yaml $common \
       --device cuda --temporal-agg --shader $SHADER" ;;
   esac
 }
 XS=$W4/baselines/ig_xskill/train        # XSkill hydra base_dev_dir
+RH=$W4/baselines/ig_rhyme/train         # RHyME stage-2 base_dev_dir (its encoder is XSkill's stage 1)
+RHP=$W4/baselines/ig_rhyme/pairs        # RHyME retrieval / imagined demonstrations (qap.week4.rhyme_pair)
+RHYME_PCT=${RHYME_PCT:-0.5}             # RHyME paired_percent: share of episodes on imagined demos
+xs2_data=("pretrain_path=$XS/xskill/experiment/pretrain"   # XSkill / RHyME stage-2 data and encoder
+  "human_root=$QAP_HUMAN_ROOT" "sim_root=$SIM_ROOT" "robot_root=$ROBOT_ROOT"
+  "human_dataset_file=$CFG/human_train_config_45.json" "sim_dataset_file=$CFG/sim_train_config_45.json"
+  "robot_dataset_file=$CFG/robot_train_config_45.json")
 xskill_env() {
   export PYTHONPATH="$REPO/examples/baselines/xskill:$PYTHONPATH"
   export WANDB_MODE=offline HF_HOME=${HF_HOME:-$REPO/.hf_home}
@@ -204,23 +224,43 @@ case "$STAGE" in
   state_calib) # 4.9c: their rollouts on the calibration scenes (executor choice, table section D)
     need "$R/state_${KIND}/policy.pt"
     python -m qap.week4.state_bc rollout --kind "$KIND" --mode igsub --splits calib --procs "$PROCS" --device cpu ;;
+  zilot_train) # 4.12a: ZILOT's goal-conditioned TD-MPC2 on planner + play + graded episodes (resumes)
+    need_gpu
+    python -m qap.week4.zilot train --steps "${ZILOT_STEPS:-300000}" ;;
+  zilot_eval)  # 4.12b: ZILOT planning in IG-Sub scenes (and, oracle only, on the official lists)
+    need_gpu
+    need "$R/zilot/model.pt"
+    MAPPING=${MAPPING:-oracle}
+    python -m qap.week4.zilot rollout --mapping "$MAPPING" --mode igsub --procs "${ZILOT_PROCS:-8}" --device cuda
+    if [[ $MAPPING == oracle ]]; then
+      python -m qap.week4.zilot rollout --mapping oracle --mode official --procs "${ZILOT_PROCS:-8}" --device cuda
+    fi ;;
   ig_train)   # 4.10a: IG ACT / DP / XSkill on the 45-task corpus (resumes after a kill)
     need_gpu
     case "$METHOD" in
       act|dp)
-        mod=examples.baselines.act.train_act_imitator; extra="--pred-horizon 24 --batch-size 128 --no-include-depth"
+        mod=examples.baselines.act.train_act_imitator
+        extra="--pred-horizon 24 --batch-size 128 --no-include-depth --num-dataload-workers $IG_WORKERS"
         if [[ $METHOD == dp ]]; then
           mod=examples.baselines.diffusion_policy.train_dp_imitator
-          extra="--batch-size 256 --num-dataload-workers $PROCS --unet-dims 352 704 1408 2816"
+          extra="--batch-size 256 --num-dataload-workers $IG_WORKERS --unet-dims 352 704 1408 2816"
         fi
         if ls runs/qap_w4_${METHOD}-*/checkpoints/final_model.pt >/dev/null 2>&1; then
           echo "final_model.pt exists: $(ls -td runs/qap_w4_${METHOD}-*/checkpoints/final_model.pt | head -1)"
         else
           RESUME=$(ls -t runs/qap_w4_${METHOD}-*/checkpoints/epoch_*.pt 2>/dev/null | head -1 || true)
           [[ -n "$RESUME" ]] && echo "resuming from $RESUME"
+          # /mnt/data is shared and nearly full, and a DP checkpoint is ~7 GB: while training runs,
+          # keep only the newest IG_KEEP epoch_*.pt (2 by default, so one complete file survives a
+          # crash in the middle of a save)
+          ( while sleep 120; do
+              ls -t runs/qap_w4_${METHOD}-*/checkpoints/epoch_*.pt 2>/dev/null | tail -n +$(( IG_KEEP + 1 )) | xargs -r rm -f || true
+            done ) &
+          pruner=$!
           # shellcheck disable=SC2086
           python -m $mod $ig_common $extra --exp-name qap_w4_${METHOD} \
             --te-cache-root "$W4/baselines/ig_${METHOD}/te_cache" ${RESUME:+--resume-from $RESUME}
+          kill $pruner 2>/dev/null || true
         fi ;;
       xskill)
         xskill_env
@@ -229,19 +269,34 @@ case "$STAGE" in
         if [[ -z "$pre" ]]; then
           python -m examples.baselines.xskill.scripts.stage1_pretrain_encoder "base_dev_dir=$XS" \
             "human_root=$QAP_HUMAN_ROOT" "sim_root=$SIM_ROOT" "robot_root=$ROBOT_ROOT" \
-            num_workers="$PROCS" video_backend=pyav
+            num_workers="$XS_WORKERS" pin_memory=False video_backend=pyav
         fi
-        python -m examples.baselines.xskill.scripts.stage2_skill_transfer "base_dev_dir=$XS" \
-          "pretrain_path=$XS/xskill/experiment/pretrain" \
-          "human_root=$QAP_HUMAN_ROOT" "sim_root=$SIM_ROOT" "robot_root=$ROBOT_ROOT" \
-          "human_dataset_file=$CFG/human_train_config_45.json" "sim_dataset_file=$CFG/sim_train_config_45.json" \
-          "robot_dataset_file=$CFG/robot_train_config_45.json" ;;
-      *) echo "METHOD must be act, dp or xskill"; exit 1 ;;
+        # resume stage 2 from its rolling checkpoint (saved every 2000 batches and at each epoch end)
+        last="$XS/xskill/experiment/transfer/last.pt"; res=()
+        [[ -f "$last" ]] && { echo "resuming stage 2 from $last"; res=("resume_ckpt_path=$last"); }
+        python -m examples.baselines.xskill.scripts.stage2_skill_transfer "base_dev_dir=$XS" num_workers="$XS_WORKERS" num_epochs="$XS_EPOCHS" max_train_steps="$XS_STEPS" "${res[@]}" \
+          "${xs2_data[@]}" ;;
+      rhyme)   # 4.10a': RHyME = XSkill stage 1 + retrieval / imagined pairing + stage 2 on the hybrid data
+        xskill_env
+        pre=$(find "$XS/xskill/experiment/pretrain" -name "*.ckpt" 2>/dev/null | head -1 || true)
+        [[ -n "$pre" ]] || { echo "RHyME uses XSkill's stage-1 encoder: run STAGE=ig_train,METHOD=xskill first"; exit 1; }
+        if [[ -f "$RHP/summary.json" ]]; then
+          echo "RHyME pairs exist: $RHP/summary.json"
+        else
+          python -m qap.week4.rhyme_pair --out "$RHP" --procs "$XS_WORKERS" -- "${xs2_data[@]}"
+        fi
+        mkdir -p "$RH"
+        last="$RH/xskill/experiment/transfer/last.pt"; res=()
+        [[ -f "$last" ]] && { echo "resuming RHyME stage 2 from $last"; res=("resume_ckpt_path=$last"); }
+        python -m examples.baselines.xskill.scripts.stage2_skill_transfer "base_dev_dir=$RH" project_name=rhyme_skill_transfer \
+          num_workers="$XS_WORKERS" num_epochs="$XS_EPOCHS" max_train_steps="$XS_STEPS" "${res[@]}" \
+          "rhyme_pairs=$RHP" "rhyme_paired_percent=$RHYME_PCT" "${xs2_data[@]}" ;;
+      *) echo "METHOD must be act, dp, xskill or rhyme"; exit 1 ;;
     esac ;;
   ig_igsub)   # 4.10b: IG checkpoint in every IG-Sub scene of the val / test instances
     need_gpu
     need_ckpt
-    [[ $METHOD == xskill ]] && xskill_env
+    [[ $METHOD == xskill || $METHOD == rhyme ]] && xskill_env
     python -m qap.week4.ig_graded --write-configs
     # shellcheck disable=SC2046
     python -m qap.week4.ig_graded --method "$METHOD" --shader "$SHADER" -- \
@@ -249,7 +304,7 @@ case "$STAGE" in
   ig_official) # 4.10c: IG's own evaluator on the seen / unseen lists (10 episodes per env id)
     need_gpu
     need_ckpt
-    [[ $METHOD == xskill ]] && xskill_env
+    [[ $METHOD == xskill || $METHOD == rhyme ]] && xskill_env
     out=$W4/baselines/ig_${METHOD}/official
     mkdir -p "$out"
     for split in seen unseen; do

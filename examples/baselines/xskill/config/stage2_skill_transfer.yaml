@@ -64,6 +64,11 @@ use_proto: True
 upsample_proto: False
 prototype_snap: True
 snap_frames: 30
+# QAP: RHyME mode (qap.week4.rhyme_pair output dir; null = XSkill, task-paired human video)
+rhyme_pairs: null
+rhyme_paired_percent: 0.5
+# QAP: stop after this many optimizer steps (null = train num_epochs)
+max_train_steps: null
 
 resume_ckpt_path: null
 

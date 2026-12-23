@@ -111,12 +111,59 @@ def _compute_stats_from_paired_dataset(paired_dataset) -> Dict[str, Dict[str, np
     }
 
 
+class RhymeConditioning:
+    """QAP: RHyME conditioning per sim episode, written by qap.week4.rhyme_pair.
+
+    Each `<repo>.pt` file in `pairs_dir` maps "repo_id::episode_index" to
+    {"imagined": (L, D) float16, "own": (L, D) float16}: the stitched embeddings of the human
+    clips retrieved for the episode's chunks, and the episode's own embedding. A fixed
+    `paired_percent` share of episodes is conditioned on its imagined demonstration and the rest
+    on its own embedding (RHyME's hybrid dataset).
+    """
+
+    def __init__(self, pairs_dir: str, paired_dataset, paired_percent: float, seed: int):
+        import bisect
+        self._bisect = bisect.bisect_right
+        self.table = {}
+        for f in sorted(Path(pairs_dir).glob("*.pt")):
+            if f.name != "library.pt":
+                self.table.update(torch.load(str(f), map_location="cpu"))
+        if not self.table:
+            raise FileNotFoundError(f"no RHyME pair files in {pairs_dir}: run qap.week4.rhyme_pair first")
+        lds = paired_dataset.sim_dataset.lerobot_dataset
+        self.cum = list(lds.cumulative_sizes)
+        self.repos = [ds.repo_id for ds in lds.datasets]
+        self.ep = [np.fromiter((int(e) for e in ds.hf_dataset["episode_index"]), dtype=np.int64)
+                   for ds in lds.datasets]
+        keys = sorted(self.table)
+        perm = np.random.RandomState(seed).permutation(len(keys))
+        self.paired = {keys[i] for i in perm[: int(round(paired_percent * len(keys)))]}
+        missing = sum(1 for k, r in enumerate(self.repos) for e in np.unique(self.ep[k])
+                      if f"{r}::{int(e)}" not in self.table)
+        print(f"[stage2][rhyme] {len(self.table)} episodes with pairs, {len(self.paired)} conditioned "
+              f"on the imagined demonstration (paired_percent={paired_percent}), "
+              f"{missing} training episodes without pairs", flush=True)
+        if missing:
+            raise RuntimeError("some training episodes have no RHyME pairs: rerun qap.week4.rhyme_pair")
+
+    def __call__(self, sim_idx: int) -> torch.Tensor:
+        k = self._bisect(self.cum, sim_idx)
+        local = sim_idx - (self.cum[k - 1] if k else 0)
+        key = f"{self.repos[k]}::{int(self.ep[k][local])}"
+        e = self.table[key]
+        return (e["imagined"] if key in self.paired else e["own"]).float()
+
+
 class PairedToStage2Adapter(torch.utils.data.Dataset):
-    def __init__(self, paired_dataset, pred_horizon: int, obs_horizon: int, snap_frames: int):
+    def __init__(self, paired_dataset, pred_horizon: int, obs_horizon: int, snap_frames: int,
+                 rhyme: "RhymeConditioning" = None):
         self.paired_dataset = paired_dataset
         self.pred_horizon = pred_horizon
         self.obs_horizon = obs_horizon
         self.snap_frames = snap_frames
+        self.rhyme = rhyme
+        if rhyme is not None:   # QAP: the conditioning is precomputed, so do not decode human videos
+            paired_dataset.skip_human_video = True
         print(
             f"[stage2] Adapter initialized: samples={len(self.paired_dataset)}, "
             f"pred_horizon={self.pred_horizon}, obs_horizon={self.obs_horizon}"
@@ -147,7 +194,6 @@ class PairedToStage2Adapter(torch.utils.data.Dataset):
         #     raise ValueError("No robot view found in paired sample")
         # robot_clip = robot_obs[sorted(view_keys)[0]]
         robot_clip = sample["skill_frames"]["view_1"]
-        human_clip = sample["human_video"]
         obs = sample["robot_obs"]["states"]
         actions = sample["robot_actions"]
         if isinstance(obs, torch.Tensor):
@@ -157,11 +203,15 @@ class PairedToStage2Adapter(torch.utils.data.Dataset):
         obs = _fit_horizon(np.asarray(obs, dtype=np.float32), self.obs_horizon)
         actions = _fit_horizon(np.asarray(actions, dtype=np.float32), self.pred_horizon)
         robot_images = _fit_horizon(self._to_tchw_float01(robot_clip), self.obs_horizon)
-        human_images = _fit_horizon(
-            self._to_tchw_float01(human_clip),
-            self.snap_frames
-        )
-        return {
+        if self.rhyme is not None:
+            human = {"human_proto_seq": self.rhyme(self.paired_dataset.valid_indices[idx])}
+        else:
+            human_images = _fit_horizon(
+                self._to_tchw_float01(sample["human_video"]),
+                self.snap_frames
+            )
+            human = {"human_images": torch.from_numpy(np.ascontiguousarray(human_images)).float().clone()}
+        return {**human,
             "obs": torch.from_numpy(
                 np.ascontiguousarray(obs[: self.obs_horizon])
             ).float().clone(),
@@ -172,10 +222,6 @@ class PairedToStage2Adapter(torch.utils.data.Dataset):
 
             "images": torch.from_numpy(
                 np.ascontiguousarray(robot_images[: self.obs_horizon])
-            ).float().clone(),
-
-            "human_images": torch.from_numpy(
-                np.ascontiguousarray(human_images)
             ).float().clone(),
         }
 
@@ -409,44 +455,10 @@ def _load_finetune_weights(
     if len(unexpected) > 0:
         print("[stage2] Unexpected keys preview:", unexpected[:20], flush=True)
 
-@hydra.main(
-    version_base=None,
-    config_path="../config",
-    config_name="stage2_skill_transfer",
-)
-def train_xskill_bc(cfg: DictConfig):
-    # create save dir
-    # unique_id = str(uuid.uuid4())
-    # save_dir = os.path.join(cfg.save_dir, unique_id)
-    save_dir = cfg.save_dir
-    cfg.save_dir = save_dir
-    os.makedirs(save_dir, exist_ok=True)
-    OmegaConf.save(cfg, os.path.join(save_dir, "hydra_config.yaml"))
-    print(f"output_dir: {save_dir}")
-    print(
-        f"[stage2] Run config: epochs={cfg.num_epochs}, batch_size={cfg.batch_size}, "
-        f"use_proto={cfg.use_proto}, proto_snap={cfg.prototype_snap}"
-    )
-    
-    use_wandb = os.environ.get("WANDB_DISABLED", "").lower() not in {"1", "true", "yes"}
-    # Set up logger
-    if use_wandb:
-        wandb.init(project=cfg.project_name)
-        wandb.config.update(OmegaConf.to_container(cfg))
-
-    # set seed
-    torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    random.seed(cfg.seed)
-
-    # parameters
-    pred_horizon = cfg.pred_horizon
-    obs_horizon = cfg.obs_horizon
+def build_paired_dataset(cfg: DictConfig):
+    """IG's stage-2 paired dataset (moved out of train_xskill_bc so qap.week4.rhyme_pair
+    builds exactly the same human / sim datasets)."""
     snap_frames = int(cfg.get("snap_frames", 10))
-    prototype_snap = bool(cfg.get("prototype_snap", True))
-
-    need_proto = bool(cfg.get("use_proto", False))
-
     paired_source = str(cfg.paired_source).lower()
     if paired_source not in {"sim", "robot"}:
         raise ValueError(f"Unknown paired_source={paired_source!r}, expected 'sim' or 'robot'")
@@ -497,17 +509,66 @@ def train_xskill_bc(cfg: DictConfig):
         paired_dataset = HumanSimPairedDataset(paired_cfg)
     else:
         paired_dataset = HumanRobotPairedDataset(paired_cfg)
+    return paired_dataset, paired_source
+
+
+@hydra.main(
+    version_base=None,
+    config_path="../config",
+    config_name="stage2_skill_transfer",
+)
+def train_xskill_bc(cfg: DictConfig):
+    # create save dir
+    # unique_id = str(uuid.uuid4())
+    # save_dir = os.path.join(cfg.save_dir, unique_id)
+    save_dir = cfg.save_dir
+    cfg.save_dir = save_dir
+    os.makedirs(save_dir, exist_ok=True)
+    OmegaConf.save(cfg, os.path.join(save_dir, "hydra_config.yaml"))
+    print(f"output_dir: {save_dir}")
+    print(
+        f"[stage2] Run config: epochs={cfg.num_epochs}, batch_size={cfg.batch_size}, "
+        f"use_proto={cfg.use_proto}, proto_snap={cfg.prototype_snap}"
+    )
+    
+    use_wandb = os.environ.get("WANDB_DISABLED", "").lower() not in {"1", "true", "yes"}
+    # Set up logger
+    if use_wandb:
+        wandb.init(project=cfg.project_name)
+        wandb.config.update(OmegaConf.to_container(cfg))
+
+    # set seed
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    random.seed(cfg.seed)
+
+    # parameters
+    pred_horizon = cfg.pred_horizon
+    obs_horizon = cfg.obs_horizon
+    snap_frames = int(cfg.get("snap_frames", 10))
+    prototype_snap = bool(cfg.get("prototype_snap", True))
+
+    need_proto = bool(cfg.get("use_proto", False))
+
+    paired_dataset, paired_source = build_paired_dataset(cfg)
 
     print(
         f"[stage2] Paired dataset ready: source={paired_source}, "
         f"samples={len(paired_dataset)}"
     )
     
+    # QAP: RHyME mode, conditioning from qap.week4.rhyme_pair instead of the task-paired human video
+    rhyme = None
+    if cfg.get("rhyme_pairs", None) not in (None, "", "null", "none"):
+        rhyme = RhymeConditioning(str(cfg.rhyme_pairs), paired_dataset,
+                                  float(cfg.get("rhyme_paired_percent", 0.5)), int(cfg.seed))
+
     dataset = PairedToStage2Adapter(
         paired_dataset=paired_dataset,
         pred_horizon=int(cfg.pred_horizon),
         obs_horizon=int(cfg.obs_horizon),
         snap_frames=snap_frames,
+        rhyme=rhyme,
     )
 
     stats = _compute_stats_from_paired_dataset(paired_dataset)
@@ -688,16 +749,28 @@ def train_xskill_bc(cfg: DictConfig):
     eval_callback = hydra.utils.instantiate(cfg.eval_callback) if "eval_callback" in cfg else None
     print(f"[stage2] Eval callback enabled: {eval_callback is not None}")
 
+    # QAP: optional cap on training steps (the LR schedule still spans num_epochs), so that two
+    # methods can be compared at the same step of the same schedule
+    max_steps = int(cfg.get("max_train_steps", None) or 0)
+
     for epoch_idx in range(start_epoch, cfg.num_epochs):
+        if max_steps and global_step >= max_steps:
+            print(f"[stage2] max_train_steps={max_steps} reached (global_step={global_step})", flush=True)
+            break
         epoch_loss = list()
         epoch_action_loss = list()
         epoch_proto_prediction_loss = list()
         print(f"[stage2][epoch {epoch_idx}] starting")
 
         # batch loop
-        for batch_idx, nbatch in enumerate(dataloader):
-            if epoch_idx == start_epoch and batch_idx <= resume_batch_idx:
-                continue
+        # QAP: when resuming mid-epoch, do not fetch-and-discard the first resume_batch_idx+1
+        # batches (the loader is the bottleneck, so skipping cost as much as training on them);
+        # count on from there with fresh shuffled batches and end the epoch at the same length.
+        skip = resume_batch_idx + 1 if (epoch_idx == start_epoch and resume_batch_idx >= 0) else 0
+        for raw_idx, nbatch in enumerate(dataloader):
+            batch_idx = raw_idx + skip
+            if batch_idx >= len(dataloader):
+                break
             # data normalized in dataset
             # (B, obs_horizon, obs_dim)
             nobs = nbatch["obs"].to(device)
@@ -716,18 +789,20 @@ def train_xskill_bc(cfg: DictConfig):
             proto_snap = None
             human_proto_seq = None
             if use_proto:
-                human_image = nbatch["human_images"].to(device)
                 with torch.no_grad():
                     robot_proto_seq = _extract_traj_representation(
                         xskill_model,
                         nimage,
                         proto_pipeline,
                     )
-                    human_proto_seq = _extract_traj_representation(
-                        xskill_model,
-                        human_image,
-                        proto_pipeline,
-                    )
+                    if "human_proto_seq" in nbatch:   # QAP: RHyME, precomputed conditioning
+                        human_proto_seq = nbatch["human_proto_seq"].to(device)
+                    else:
+                        human_proto_seq = _extract_traj_representation(
+                            xskill_model,
+                            nbatch["human_images"].to(device),
+                            proto_pipeline,
+                        )
                 nproto = robot_proto_seq[:, -proto_horizon:, :]
                 if prototype_snap:
                     proto_snap = _sample_proto_snap_batch(human_proto_seq, snap_frames)
@@ -893,6 +968,25 @@ def train_xskill_bc(cfg: DictConfig):
             epoch_action_loss.append(action_loss.item())
             if use_proto and nproto is not None:
                 epoch_proto_prediction_loss.append(proto_prediction_loss.item())
+
+            if max_steps and global_step >= max_steps:
+                break
+
+        if max_steps and global_step >= max_steps and batch_idx + 1 < len(dataloader):
+            # stopped mid-epoch: keep a resumable checkpoint, not an epoch one
+            _save_training_checkpoint(
+                path=os.path.join(save_dir, "last.pt"),
+                nets=nets,
+                optimizer=optimizer,
+                lr_scheduler=lr_scheduler,
+                ema=ema,
+                epoch_idx=epoch_idx,
+                batch_idx=batch_idx,
+                global_step=global_step,
+                cfg=cfg,
+            )
+            print(f"[stage2] max_train_steps={max_steps} reached", flush=True)
+            break
 
         # Log metrics
         log_dict = {

@@ -1,0 +1,436 @@
+"""ZILOT (Rupf et al., 2024): zero-shot imitation by planning a goal-conditioned world model to
+match a goal sequence with optimal transport. Week 4 baseline, oracle and naive goal mapping.
+
+Model and planner: qap/week4/zilot_model.py (ported from martius-lab/zilot, ZILOT's settings).
+Here: our data, observation / goal spaces, actions and the two goal mappings.
+
+  observation  flattened object-centric state: 2 robot tokens (32) + 16 object slots x 24 + slot
+               mask (16) + event bits (12) = 444
+  goal space   per slot xyz (48) + open fraction (16) + event bits (12) = 76; "reached" for the
+               in-order diagnostic: every moving slot within 5 cm and its open fraction within 0.25
+  actions      one decision per K = 4 control steps (500-step budget = 125 decisions): joint-target
+               change over the K steps relative to the current qpos, scaled per joint by the
+               99.5th percentile of the data into [-1, 1], plus the gripper command mapped to
+               [-1, 1]; executed by moving the targets linearly over the K steps
+  training     reward-free: planner + play + graded episodes (held-out scenes excluded, as for
+               d_theta / AWR), hindsight goals: 60% future (geometric, gamma 0.985, in decisions),
+               20% next state, 20% random state; value_scale = 125 decisions
+  goals        16 goal-space states, the first one being the start:
+                 oracle  the IG motion planner run on the evaluation scene itself (outcome-blind,
+                         cached); ZILOT's "oracle": the expert trajectory in the agent's goal space
+                 naive   the human clip's perceived object tokens (week4/perception/tokens), used as
+                         goals as they are: human slots matched to the scene's slots by category,
+                         unmatched slots keep their reset pose, events 0 (no correction for scene or
+                         embodiment)
+  rollout      re-plan every decision; stop when the task's evaluate() reports success. Also
+               records ZILOT's goal fraction (goals reached in order) and the clip used.
+
+    python -m qap.week4.zilot train  [--steps 300000]
+    python -m qap.week4.zilot rollout --mapping oracle|naive --mode igsub|official [--procs 8]
+Output: runs/zilot/model.pt ; week4/baselines/zilot_<mapping>/{igsub,official}.json (same format
+as state ACT / DP); oracle goals cached in week4/baselines/zilot_oracle/goals/.
+IG-Sub scenes are shared by several instance steps with different clips; naive uses the clip of
+the first step (sorted) of a scene, so there is one rollout per scene as for the other baselines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import multiprocessing as mp
+import time
+import traceback
+from collections import defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from qap.common.io import load_json, save_json
+from qap.common.paths import episodes_dir, runs_dir, sub
+from qap.state.schema import EVENT_TYPES, FLAG_INDEX, OBJ_DIM, ROBOT_DIM
+
+K = 4                       # control steps per decision
+NSLOT = 16
+N_GOALS = 16
+POS_TOL, OPEN_TOL = 0.05, 0.25
+OPEN = FLAG_INDEX["open_frac"]
+OBS_DIM = 2 * ROBOT_DIM + NSLOT * OBJ_DIM + NSLOT + len(EVENT_TYPES)
+GOAL_DIM = NSLOT * 4 + len(EVENT_TYPES)
+ACT_DIM = 16
+GRIP = (7, 15)
+JOINTS = [i for i in range(16) if i not in GRIP]
+
+
+def out_dir(mapping: str) -> Path:
+    return sub("week4", "baselines", f"zilot_{mapping}")
+
+
+# --------------------------------------------------------------------------- spaces (torch, batched)
+
+def obs_vec(robot, obj, mask, events):
+    """robot [..., 2, 16], obj [..., 16, 24], mask [..., 16], events [..., E] -> [..., 444]"""
+    lead = robot.shape[:-2]
+    return torch.cat([robot.reshape(*lead, -1), obj.reshape(*lead, -1), mask.float(), events.float()], -1)
+
+
+def goal_vec(obj, events):
+    """obj [..., 16, 24], events [..., E] -> [..., 76]"""
+    lead = obj.shape[:-2]
+    return torch.cat([obj[..., :3].reshape(*lead, -1), obj[..., OPEN], events.float()], -1)
+
+
+def pad_obj(obj: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    o = np.zeros((obj.shape[0], NSLOT, OBJ_DIM), np.float32) if obj.ndim == 3 else np.zeros((NSLOT, OBJ_DIM), np.float32)
+    n = min(obj.shape[-2], NSLOT)
+    o[..., :n, :] = obj[..., :n, :]
+    m = np.zeros(NSLOT, bool)
+    m[:n] = True
+    return o, m
+
+
+def reached(goal: np.ndarray, state_goal: np.ndarray, moving: np.ndarray) -> bool:
+    """goal / state_goal [76]; moving [16] bool (slots compared)."""
+    p = np.linalg.norm(goal[:48].reshape(NSLOT, 3) - state_goal[:48].reshape(NSLOT, 3), axis=1)
+    o = np.abs(goal[48:64] - state_goal[48:64])
+    return bool(np.all(p[moving] <= POS_TOL) and np.all(o[moving] <= OPEN_TOL))
+
+
+# --------------------------------------------------------------------------- data
+
+class Data:
+    """(n_steps + 1)-long decision sequences with hindsight goals from an EpisodeStore (frame skip K)."""
+
+    def __init__(self, store, n_steps: int, gamma: float, stats: Optional[Dict] = None):
+        self.st, self.n, self.gamma = store, n_steps, gamma
+        t_in, L = store.t_in, store.ep_len[store.ep_of]
+        self.start = torch.nonzero(t_in + n_steps * K < L).squeeze(1)       # sequences inside the episode
+        self.stats = stats or self._stats()
+        self.scale = torch.tensor(self.stats["scale"])
+        self.glo, self.ghi = torch.tensor(self.stats["grip_lo"]), torch.tensor(self.stats["grip_hi"])
+
+    def _raw_delta(self, i):
+        a = self.st.action[i + K - 1].clone()                                # target at the last sub-step
+        q = self.st.robot[i]
+        for arm in (0, 1):
+            a[:, arm * 8: arm * 8 + 7] -= q[:, arm, :7]
+        return a
+
+    def _stats(self) -> Dict:
+        i = self.start[torch.randint(len(self.start), (min(200_000, len(self.start)),))]
+        d = self._raw_delta(i)
+        scale = torch.quantile(d.abs(), 0.995, dim=0).clamp_min(1e-3)
+        g = d[:, list(GRIP)]
+        lo, hi = g.min(0).values, g.max(0).values
+        hi = torch.where(hi - lo < 1e-6, lo + 1.0, hi)
+        return dict(scale=scale.tolist(), grip_lo=lo.tolist(), grip_hi=hi.tolist())
+
+    def norm_action(self, i):
+        d = self._raw_delta(i)
+        a = d / self.scale
+        a[:, list(GRIP)] = 2 * (d[:, list(GRIP)] - self.glo) / (self.ghi - self.glo) - 1
+        return a.clamp(-1, 1)
+
+    def batch(self, B: int, device) -> Dict[str, torch.Tensor]:
+        st = self.st
+        i0 = self.start[torch.randint(len(self.start), (B,))]
+        ep = st.ep_of[i0]
+        last = st.ep_start[ep] + st.ep_len[ep] - 1
+        idx = torch.stack([i0 + t * K for t in range(self.n + 1)])          # [T+1, B]
+        flat = idx.reshape(-1)
+        # one goal per time step, as in ZILOT's buffer: 20% next decision, 20% random state, 60%
+        # geometric future (units of K), the first and last clamped to the episode end
+        n, end = len(flat), last.repeat(self.n + 1)
+        geo = torch.distributions.Geometric(probs=torch.full((n,), 1.0 - self.gamma)).sample().long() + 1
+        u = torch.rand(n)
+        gi = torch.minimum(torch.where(u < 0.2, flat + K, flat + geo * K), end)
+        gi = torch.where(u >= 0.8, torch.randint(st.num_states, (n,)), gi)
+
+        def gv(j):
+            return goal_vec(st.obj[j].float(), st.events[j])
+
+        obs = obs_vec(st.robot[flat], st.obj[flat].float(), st.mask[flat], st.events[flat]).view(self.n + 1, B, -1)
+        ag = gv(flat).view(self.n + 1, B, -1)
+        goal = gv(gi).view(self.n + 1, B, -1)
+        done = ((ag[:-1] - goal[:-1]).abs().max(-1).values <= 1e-6)[..., None]
+        next_done = ((ag[1:] - goal[:-1]).abs().max(-1).values <= 1e-6)[..., None]
+        act = torch.stack([self.norm_action(idx[t]) for t in range(self.n)])
+        return dict(obs=obs.to(device), ag=ag.to(device), goal=goal.to(device), done=done.to(device),
+                    next_done=next_done.to(device), action=act.to(device))
+
+
+def train(args) -> None:
+    from qap.collect.heldout import heldout_tasks, keep_episode
+    from qap.quasimetric.data import EpisodeStore, StoreConfig
+    from qap.week4.zilot_model import Trainer, WorldModel, save_model
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(args.seed)
+    held = heldout_tasks()
+    dirs = [d for d in (episodes_dir("mp"), episodes_dir("play"), episodes_dir("graded")) if d.exists()]
+    store = EpisodeStore(dirs, StoreConfig(frame_skip=K, max_episodes=args.max_episodes, obj_dtype=args.obj_dtype),
+                         keep=lambda m: keep_episode(m, held))
+    run = runs_dir("zilot")
+    path = run / "model.pt"
+    ck = torch.load(str(path), map_location="cpu", weights_only=False) if path.exists() else None
+    data = Data(store, args.n_steps, args.gamma, stats=ck["stats"] if ck else None)
+    model = WorldModel(OBS_DIM, GOAL_DIM, ACT_DIM, value_scale=args.budget // K).to(device)
+    tr = Trainer(model)
+    step0 = 0
+    if ck:
+        model.load_state_dict(ck["state_dict"])
+        for k_, o in (("opt", tr.opt), ("pi_opt", tr.pi_opt), ("v_opt", tr.v_opt)):
+            if k_ in ck:
+                o.load_state_dict(ck[k_])
+        step0 = int(ck.get("step", 0))
+        print(f"resuming ZILOT training from step {step0}", flush=True)
+    log = open(run / "log.jsonl", "a")
+    t0 = time.time()
+    print(f"zilot: {len(store.metas)} episodes, {store.num_states} states, {len(data.start)} sequences, "
+          f"obs {OBS_DIM}, goal {GOAL_DIM}, value_scale {model.value_scale:.0f}, device {device}", flush=True)
+    for step in range(step0 + 1, args.steps + 1):
+        info = tr.update(data.batch(args.batch, device))
+        if step % 1000 == 0 or step == step0 + 1:
+            rec = dict(step=step, **{k_: round(v, 5) for k_, v in info.items()}, sec=round(time.time() - t0))
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+            print(json.dumps(rec), flush=True)
+        if step % args.save_every == 0 or step == args.steps:
+            save_model(path, model, dict(stats=data.stats, step=step, K=K, opt=tr.opt.state_dict(),
+                                         pi_opt=tr.pi_opt.state_dict(), v_opt=tr.v_opt.state_dict()))
+    print(f"done -> {path}")
+
+
+# --------------------------------------------------------------------------- goals
+
+def subsample(n: int, k: int = N_GOALS) -> np.ndarray:
+    return np.round(np.linspace(0, n - 1, min(k, n))).astype(np.int64)
+
+
+def oracle_goals(rec, solve, task: str, grade: str, seed: int) -> Dict:
+    """Goal-space trajectory of the IG planner run on this scene (cached)."""
+    from qap.common.timeout import time_limit, trial_timeout
+
+    p = out_dir("oracle") / "goals" / task / grade / f"s{seed}.npz"
+    if p.exists():
+        with np.load(p) as z:
+            return dict(goals=z["goals"], planner_success=bool(z["planner_success"]))
+    ok = False
+    try:
+        with time_limit(trial_timeout()):
+            left, right = solve(rec, seed=seed, debug=False, vis=False)
+        ok = bool(rec.unwrapped.evaluate()["success"].reshape(-1)[0].item()) \
+            and not (isinstance(left, int) or isinstance(right, int))
+    except Exception:
+        ok = False
+    arr = rec.episode_arrays()
+    rec.flush(Path("."), {}, save=False)
+    if not arr or arr["obj"].shape[0] < 2:
+        raise RuntimeError("the planner produced no trajectory for the oracle goals")
+    obj, _ = pad_obj(arr["obj"].astype(np.float32))
+    k = subsample(obj.shape[0])
+    g = goal_vec(torch.from_numpy(obj[k]), torch.from_numpy(arr["events"][k].astype(np.float32))).numpy()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(p, goals=g, planner_success=ok)
+    return dict(goals=g, planner_success=ok)
+
+
+def naive_goals(clip: str, scene_cat: np.ndarray, s0_obj: np.ndarray) -> np.ndarray:
+    """Perceived human tokens as goals; human slots matched to scene slots by category."""
+    from qap.perception.common import perc_dir
+
+    with np.load(perc_dir() / "tokens" / f"{clip}.npz") as z:
+        hobj, hcat = z["obj"].astype(np.float32), z["cat"].astype(np.int64)
+    k = subsample(hobj.shape[0])
+    obj = np.repeat(s0_obj[None], len(k), 0)                 # unmatched slots keep their reset pose
+    used = set()
+    for j, c in enumerate(scene_cat[:NSLOT]):
+        cand = [i for i in range(len(hcat)) if hcat[i] == c and i not in used and np.abs(hobj[:, i, :3]).sum() > 0]
+        if cand:
+            used.add(cand[0])
+            obj[:, j] = hobj[k, cand[0]]
+    return goal_vec(torch.from_numpy(obj), torch.zeros(len(k), len(EVENT_TYPES))).numpy()
+
+
+# --------------------------------------------------------------------------- rollouts
+
+def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], mapping: str, clips: Dict,
+                  budget: int, device) -> Dict:
+    from qap.state.categories import CategoryVocab
+    from qap.state.recorder import StateRecorder
+    from qap.week4.zilot_model import ZILOTPlanner
+
+    env, level, solve = make()
+    rec = StateRecorder(env, task=task, level=level)
+    vocab = CategoryVocab()
+    planner = ZILOTPlanner(model)
+    scale = np.asarray(stats["scale"], np.float32)
+    glo, ghi = np.asarray(stats["grip_lo"], np.float32), np.asarray(stats["grip_hi"], np.float32)
+    keys = [f"panda_wristcam-{i}" for i in (0, 1)]
+    out = {}
+    for seed in seeds:
+        try:
+            extra = {}
+            if mapping == "oracle":
+                og = oracle_goals(rec, solve, task, grade, seed)
+                goals, extra["planner_success"] = og["goals"], og["planner_success"]
+            rec.reset(seed=seed)
+            cat = np.array([vocab.id(s.category) for s in rec.ex.slots], np.int64)
+
+            def state():
+                s = rec.ex.extract(rec.last_info)
+                o, m = pad_obj(s["obj"].astype(np.float32))
+                return s["robot"].astype(np.float32), o, m, s["events"].astype(np.float32)
+
+            robot, o, m, ev = state()
+            if mapping == "naive":
+                goals = naive_goals(clips[seed], cat, o)
+                extra["clip"] = clips[seed]
+            gt = torch.as_tensor(goals, dtype=torch.float32, device=device)
+            planner.reset(gt)
+            moving = np.linalg.norm(goals[:, :48].reshape(len(goals), NSLOT, 3) - goals[:1, :48].reshape(1, NSLOT, 3),
+                                    axis=2).max(0) > 0.02
+            moving = moving & m if (moving & m).any() else m
+            gptr, ok, t = 0, False, 0
+            while t < budget and not ok:
+                ob = obs_vec(*(torch.as_tensor(x)[None] for x in (robot, o, m, ev)))[0].to(device)
+                a = planner.act(ob).cpu().numpy()
+                d = np.clip(a, -1, 1) * scale
+                g = glo + (np.clip(a[list(GRIP)], -1, 1) + 1) / 2 * (ghi - glo)
+                q0 = robot[:, :7].copy()
+                for j in range(1, K + 1):
+                    tgt = np.empty(16, np.float32)
+                    for arm in (0, 1):
+                        tgt[arm * 8: arm * 8 + 7] = q0[arm] + j / K * d[arm * 8: arm * 8 + 7]
+                        tgt[arm * 8 + 7] = g[arm]
+                    rec.step({keys[0]: tgt[:8], keys[1]: tgt[8:]})
+                    t += 1
+                    if bool(rec.unwrapped.evaluate()["success"].reshape(-1)[0].item()):
+                        ok = True
+                        break
+                    if t >= budget:
+                        break
+                robot, o, m, ev = state()
+                sg = goal_vec(torch.from_numpy(o), torch.from_numpy(ev)).numpy()
+                while gptr < len(goals) and reached(goals[gptr], sg, moving):
+                    gptr += 1
+            rec.flush(Path("."), {}, save=False)
+            out[seed] = dict(success=ok, steps=t, goal_frac=gptr / len(goals), **extra)
+        except Exception as e:
+            out[seed] = dict(error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc(limit=3))
+            try:
+                rec.flush(Path("."), {}, save=False)
+            except Exception:
+                pass
+    env.close()
+    return out
+
+
+def _job(job):
+    mapping, mode, task, where, seeds, clips, budget, device = job
+    from qap.common.envs import make_env, mp_solution
+    from qap.scenes.graded import make_graded_env
+    from qap.week4.zilot_model import load_model
+
+    model, ck = load_model(runs_dir("zilot") / "model.pt", device)
+    if mode == "igsub":
+        def make():
+            env, solve, spec = make_graded_env(task, where)
+            return env, str(spec["level"]), solve
+    else:
+        def make():
+            return make_env(task, where), where, mp_solution(task, where)
+    try:
+        r = rollout_scene(model, ck["stats"], make, task, where, seeds, mapping, clips, budget, device)
+    except Exception as e:
+        r = {s: dict(error=f"{type(e).__name__}: {e}") for s in seeds}
+    return mode, task, where, r
+
+
+def igsub_scene_clips(splits) -> Dict[str, Dict[int, str]]:
+    """(task/grade) -> {seed: clip of the first (sorted) instance step of that scene}."""
+    from qap.perception.common import clip_of_step
+
+    out = defaultdict(dict)
+    for s in splits:
+        p = sub("week3") / f"instances_{s}.json"
+        for x in sorted(load_json(p) if p.exists() else [], key=lambda x: str(x.get("id", ""))):
+            for st in x["steps"]:
+                tg = f"{st['task']}/{st['grade']}"
+                if int(st["seed"]) not in out[tg]:
+                    out[tg][int(st["seed"])] = clip_of_step(st)
+    return dict(out)
+
+
+def rollout(args) -> None:
+    from qap.week4.state_bc import official_envs
+
+    if args.mapping == "naive" and args.mode == "official":
+        raise SystemExit("naive goals need perceived tokens of the human clip: IG-Sub only")
+    out_p = out_dir(args.mapping) / f"{args.mode}.json"
+    done = load_json(out_p) if out_p.exists() else {}
+    jobs = []
+    if args.mode == "igsub":
+        for tg, sc in sorted(igsub_scene_clips(tuple(args.splits)).items()):
+            task, grade = tg.split("/")
+            todo = [s for s in sorted(sc) if "success" not in done.get(f"{tg}/s{s}", {})]
+            for i in range(0, len(todo), args.chunk):
+                part = todo[i:i + args.chunk]
+                jobs.append((args.mapping, "igsub", task, grade, part, {s: sc[s] for s in part}, args.budget, args.device))
+    else:
+        for split, level, task, env_id in official_envs(args.lists):
+            if env_id in done and not any("error" in e for e in done[env_id]["episodes"]):
+                continue
+            jobs.append((args.mapping, "official", task, level,
+                         list(range(args.official_seed0, args.official_seed0 + args.episodes)), {}, args.budget,
+                         args.device))
+    print(f"zilot-{args.mapping} {args.mode}: {len(jobs)} jobs", flush=True)
+    ctx = mp.get_context("spawn")
+    t0 = time.time()
+    with ctx.Pool(args.procs, maxtasksperchild=1) as pool:
+        for mode, task, where, r in pool.imap_unordered(_job, jobs):
+            if mode == "igsub":
+                for s, v in r.items():
+                    done[f"{task}/{where}/s{s}"] = v
+            else:
+                env_id = next(e for _, lv, t, e in official_envs(args.lists) if t == task and lv == where)
+                done[env_id] = dict(episodes=[dict(seed=s, **v) for s, v in r.items()],
+                                    success=float(np.mean([v.get("success", False) for v in r.values()])))
+            save_json(done, out_p)
+            ok = [v.get("success", False) for v in r.values()]
+            gf = [v["goal_frac"] for v in r.values() if "goal_frac" in v]
+            err = [v["error"] for v in r.values() if "error" in v]
+            print(f"  {task} {where}: {sum(ok)}/{len(ok)} success, goal_frac {np.mean(gf) if gf else float('nan'):.2f}"
+                  f"{', error: ' + err[0] if err else ''}, {(time.time() - t0) / 60:.0f} min", flush=True)
+    print(f"-> {out_p}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["train", "rollout"])
+    ap.add_argument("--steps", type=int, default=300_000)
+    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--n-steps", type=int, default=3)
+    ap.add_argument("--gamma", type=float, default=0.985,
+                    help="geometric future-goal offset, in decisions (ZILOT: 0.975 at episode length 50, 0.99 at 200)")
+    ap.add_argument("--max-episodes", type=int, default=None)
+    ap.add_argument("--obj-dtype", default="float32", help="float16 halves the store's memory")
+    ap.add_argument("--save-every", type=int, default=10_000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mapping", choices=["oracle", "naive"], default="oracle")
+    ap.add_argument("--mode", choices=["igsub", "official"], default="igsub")
+    ap.add_argument("--splits", nargs="+", default=["val", "test"])
+    ap.add_argument("--lists", nargs="+", default=["seen_5tasks_env_list.txt", "unseen_5tasks_env_list.txt"])
+    ap.add_argument("--episodes", type=int, default=10)
+    ap.add_argument("--official-seed0", type=int, default=20000)
+    ap.add_argument("--budget", type=int, default=500, help="control steps (value_scale = budget / K decisions)")
+    ap.add_argument("--chunk", type=int, default=4)
+    ap.add_argument("--procs", type=int, default=8)
+    ap.add_argument("--device", default="cuda")
+    args = ap.parse_args()
+    train(args) if args.cmd == "train" else rollout(args)
+
+
+if __name__ == "__main__":
+    main()

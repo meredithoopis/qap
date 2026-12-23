@@ -15,7 +15,7 @@ The conditioning video is whatever IG's processor samples for the task (IG proto
 specific clip of a multi-step step.
 
     python -m qap.week4.ig_graded --write-configs       # IG eval dataset configs for the IG-Sub tasks
-    python -m qap.week4.ig_graded --method act|dp|xskill [--shader default] -- <IG eval args>
+    python -m qap.week4.ig_graded --method act|dp|xskill|rhyme [--shader default] -- <IG eval args>
       IG eval args: everything the IG script needs except --eval-config/--num-episodes/--num-envs/
       --output-dir (e.g. --checkpoint ... --input-mode ... --human-root ... --sim-root ...).
     python -m qap.week4.ig_graded --method ... --official [--shader default] -- <all IG eval args>
@@ -44,6 +44,8 @@ MODULES = {
     "act": "examples.baselines.act.eval_act_imitator",
     "dp": "examples.baselines.diffusion_policy.eval_dp_imitator",
     "xskill": REPO_ROOT / "examples" / "baselines" / "xskill" / "scripts" / "eval_xskill.py",
+    # RHyME's policy is an XSkill stage-2 policy (trained on retrieved pairs): same evaluator
+    "rhyme": REPO_ROOT / "examples" / "baselines" / "xskill" / "scripts" / "eval_xskill.py",
 }
 
 
