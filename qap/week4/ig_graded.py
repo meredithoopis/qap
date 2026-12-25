@@ -3,10 +3,12 @@
 IG's own eval scripts are used unchanged (checkpoint loading, human-video conditioning through
 HumanVideoSimEvaluateProcessor, action decoding, success = success_once); this shim only changes
 WHICH scene each episode runs in. Per (task, grade) group a child process:
-  * replaces the module's load_eval_config with one entry per scene (the IG env id of the grade's
-    level, so the processor finds the task's human videos), num_episodes = 1;
+  * replaces the module's load_eval_config with one entry per scene, num_episodes = 1. The id is
+    IG's level-prefixed one (L3_TwoRobotX-v1), NOT the gym id: IG's processor looks up both the human
+    video and the action/state normalisation statistics with it;
   * disables IG's resume logic (several scenes share one env id);
-  * replaces make_eval_envs_with_level: QAP's level flags + the grade's asset remap, shader from
+  * replaces make_eval_envs_with_level: QAP's level flags + the grade's asset remap (but, as in all
+    IG evaluators, the arms are not swapped in the mirrored L2 scenes), shader from
     --shader (rt-fast needs OptiX), and a first wrapper that resets at the scene's seed and parks
     the G4-hidden objects (the same scene QAP's executor and the planner run);
   * wraps evaluate_single_env to record success per scene.
@@ -47,6 +49,12 @@ MODULES = {
     # RHyME's policy is an XSkill stage-2 policy (trained on retrieved pairs): same evaluator
     "rhyme": REPO_ROOT / "examples" / "baselines" / "xskill" / "scripts" / "eval_xskill.py",
 }
+
+
+# Bump when a fix changes what an episode measures: entries with another value are set aside and redone.
+#   2: IG's level-prefixed ids (before: gym ids, so L0/L2 scenes used the L3 statistics and L3 scenes
+#      failed), arms unswapped in L2 scenes
+PROTOCOL = 2
 
 
 def out_path(method: str) -> Path:
@@ -93,7 +101,7 @@ def graded_reset_wrapper():
 
 def child(args, passthrough: List[str]) -> None:
     from qap.common.envs import set_level_flags
-    from qap.common.tasks import env_id_for
+    from qap.common.tasks import dataset_id, env_id_for
     from qap.scenes.graded import install_asset_remap, resolve_hide
     from qap.scenes.graded_specs import grade_spec
 
@@ -101,7 +109,8 @@ def child(args, passthrough: List[str]) -> None:
     seeds = [int(s) for s in args.seeds.split(",")]
     spec = grade_spec(task, grade)
     level = str(spec["level"])
-    env_id = env_id_for(task, level)
+    env_id = env_id_for(task, level)                # gym id, only for building the env
+    ig_id = dataset_id(task, level)                 # id for IG's processor (videos, statistics)
     hide = resolve_hide(task, spec["hide"]) if spec.get("hide") else []
     GradedReset = graded_reset_wrapper()
     mod = load_module(args.method)
@@ -109,12 +118,15 @@ def child(args, passthrough: List[str]) -> None:
     res_p = out_path(args.method)
 
     def load_eval_config(_path):
-        return {"eval_name": f"igsub_{task}_{grade}", "environments": [{"env_id": env_id} for _ in seeds]}
+        return {"eval_name": f"igsub_{task}_{grade}", "environments": [{"env_id": ig_id} for _ in seeds]}
 
     def make_eval_envs_with_level(base_env_name, level, num_envs, sim_backend, env_kwargs, other_kwargs,
                                   video_dir, wrappers, **_ignored):
-        mod.set_l_level(level)                      # IG's env vars ...
-        set_level_flags(str(spec["level"]))         # ... and QAP's flags (as in every QAP scene)
+        # Same scene as QAP's executors: L3 is a separate env class with the legacy L3 switch off, so
+        # clear IG's env vars and set QAP's flags. mirror_robot_pose=False is IG's protocol: in L2
+        # scenes the objects are mirrored but each arm keeps the side it has in the training data.
+        mod.set_l_level("L0")
+        set_level_flags(str(spec["level"]), mirror_robot_pose=False)
         if spec.get("remap") and not state["remap"]:
             install_asset_remap(task, str(spec["level"]), spec["remap"])
             state["remap"] = True
@@ -135,7 +147,7 @@ def child(args, passthrough: List[str]) -> None:
             r = orig_single(*a, **kw)
         except Exception as e:                       # keep going with the next scene
             r = dict(status="error", error=f"{type(e).__name__}: {e}")
-        rec = dict(status=r.get("status"), sec=round(time.time() - t0, 1))
+        rec = dict(status=r.get("status"), sec=round(time.time() - t0, 1), protocol=PROTOCOL)
         if r.get("status") == "success":
             rec.update(success=bool((r.get("success_once_mean") or 0.0) > 0.5),
                        success_at_end=bool((r.get("success_at_end_mean") or 0.0) > 0.5))
@@ -179,10 +191,22 @@ def official(args, passthrough: List[str]) -> None:
     mod.main()
 
 
+def set_aside_old(res_p: Path) -> None:
+    """Move entries of an earlier protocol to igsub_old.json, so they are redone and never tabulated."""
+    done = load_json(res_p) if res_p.exists() else {}
+    old = {k: v for k, v in done.items() if v.get("protocol") != PROTOCOL}
+    if old:
+        old_p = res_p.with_name("igsub_old.json")
+        save_json({**(load_json(old_p) if old_p.exists() else {}), **old}, old_p)
+        save_json({k: v for k, v in done.items() if k not in old}, res_p)
+        print(f"{len(old)} scenes from an earlier protocol moved to {old_p}; they will be rerun", flush=True)
+
+
 def parent(args, passthrough: List[str]) -> None:
     from qap.week4.state_bc import igsub_scenes
 
     res_p = out_path(args.method)
+    set_aside_old(res_p)
     groups: Dict[str, List[int]] = {}
     for tg, seeds in sorted(igsub_scenes().items()):
         done = load_json(res_p) if res_p.exists() else {}

@@ -574,6 +574,12 @@ sbatch -J w4_ig_act_o --export=ALL,STAGE=ig_official,METHOD=act qap/scripts/week
   objects: the same scene the planner and QAP's executor see. Each (task, grade) runs in its own
   process, because the remaps patch loaders process-wide. Output:
   `week4/baselines/ig_<method>/igsub.json`.
+  - IG's processor gets IG's level-prefixed id (`L3_TwoRobotX-v1`), which selects the human video
+    and the normalisation statistics. Results made before 2026-12-25 used the gym id instead: G0/G1
+    were normalised with the L3 statistics and G3/G4 failed. They are invalid. Rerunning `ig_igsub`
+    moves them to `igsub_old.json` and redoes every scene.
+  - In L2 scenes (G1) the arms are not swapped, as in all of IG's evaluators. QAP's own rollouts
+    swap them. The objects are in the same places either way.
 - **Official** (`ig_official`): IG's evaluator on `{seen,unseen}_5tasks_env_list.txt` with
   `human/sim_test_config_{seen,unseen}.json`, 10 episodes per env id. The only change is the
   shader (`SHADER=default`, because rt-fast needs OptiX). Output:
