@@ -650,7 +650,10 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
   - Hindsight goals: 60% future, 20% next state, 20% random.
   - Reward −1 per decision until the goal is reached, value scale 125.
   - Output: `runs/zilot/model.pt`, saved every 10k steps; a rerun resumes from it.
-  - `log.jsonl` holds the losses; `td_mean` should settle between −125 and 0.
+  - `log.jsonl` holds the losses. 20% of the goals are random states, mostly unreachable (value
+    near −125), so `td_mean` should go well below −10. If it stays near −3, the values are too high.
+  - Before `zilot_eval`, run `STAGE=zilot_diag` (minutes). V should be about −d for goals d decisions
+    ahead and near −125 for random states of another task.
 - **Planning:** iCEM (horizon 16, population 512, 4 iterations) maximises −OT between the
   visited and predicted states and the goals. The cost is clip(−V / 125, 0, 1); Sinkhorn uses
   eps 0.02 and 500 iterations. It re-plans at every decision and stops when `evaluate()`

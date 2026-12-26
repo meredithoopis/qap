@@ -26,6 +26,7 @@ Here: our data, observation / goal spaces, actions and the two goal mappings.
                records ZILOT's goal fraction (goals reached in order) and the clip used.
 
     python -m qap.week4.zilot train  [--steps 300000]
+    python -m qap.week4.zilot diagnose                     # is the value a time-to-goal? run before rollout
     python -m qap.week4.zilot rollout --mapping oracle|naive --mode igsub|official [--procs 8]
 Output: runs/zilot/model.pt ; week4/baselines/zilot_<mapping>/{igsub,official}.json (same format
 as state ACT / DP); oracle goals cached in week4/baselines/zilot_oracle/goals/.
@@ -200,6 +201,65 @@ def train(args) -> None:
             save_model(path, model, dict(stats=data.stats, step=step, K=K, opt=tr.opt.state_dict(),
                                          pi_opt=tr.pi_opt.state_dict(), v_opt=tr.v_opt.state_dict()))
     print(f"done -> {path}")
+
+
+@torch.no_grad()
+def diagnose(args) -> None:
+    """Does the trained value measure time? V, Vg and Q should be about -d for a goal that the episode
+    itself first reaches d decisions later, and close to -value_scale for a random state of another
+    task. If instead Q is far higher (nearer 0) at the policy's action than at the data's action, the
+    policy exploits actions outside the data and the TD targets are too high."""
+    from qap.collect.heldout import heldout_tasks, keep_episode
+    from qap.quasimetric.data import EpisodeStore, StoreConfig
+    from qap.week4.zilot_model import load_model
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(args.seed)
+    model, ck = load_model(runs_dir("zilot") / "model.pt", device)
+    held = heldout_tasks()
+    dirs = [d for d in (episodes_dir("mp"), episodes_dir("play"), episodes_dir("graded")) if d.exists()]
+    st = EpisodeStore(dirs, StoreConfig(frame_skip=K, max_episodes=args.max_episodes, obj_dtype=args.obj_dtype),
+                      keep=lambda m: keep_episode(m, held))
+    data = Data(st, args.n_steps, args.gamma, stats=ck["stats"])
+    end = (st.ep_start + st.ep_len - 1)[st.ep_of]
+    task_ids = {t: j for j, t in enumerate(sorted({str(m.get("task")) for m in st.metas}))}
+    task = torch.tensor([task_ids[str(m.get("task"))] for m in st.metas])[st.ep_of]
+
+    def gv(j):
+        return goal_vec(st.obj[j].float(), st.events[j])
+
+    def row(name, i, g):
+        z = model.encode(obs_vec(st.robot[i], st.obj[i].float(), st.mask[i], st.events[i]).to(device))
+        zg, zag = model.encode_goal(gv(g).to(device)), model.encode_goal(gv(i).to(device))
+        a = data.norm_action(i).to(device)
+        mu = model.pi(z, zg)[0]
+        q = {k: model.Q(z, x, zg, return_type="avg").mean().item() for k, x in (("data", a), ("pi", mu))}
+        rec = dict(goal=name, n=len(i), V=model.V(z, zg).mean().item(), Vg=model.Vg(zag, zg).mean().item(),
+                   Q_data_action=q["data"], Q_policy_action=q["pi"], data_abs_action=a.abs().mean().item(),
+                   policy_abs_action=mu.abs().mean().item(), policy_saturated=(mu.abs() > 0.95).float().mean().item())
+        print(json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in rec.items()}), flush=True)
+        return rec
+
+    print(f"step {ck.get('step')}, {len(task_ids)} tasks, value_scale {model.value_scale:.0f}", flush=True)
+    rows, N = [], 4096
+    for d in (1, 2, 4, 8, 16, 32, 64):
+        i = data.start[torch.randint(len(data.start), (N * 16,))]
+        i = i[i + d * K <= end[i]]
+        g = i + d * K
+        # the goal is new at decision d: an object moved > 1 mm (or an event fired) in the last one
+        new = ((gv(g) - gv(g - K)).abs().max(-1).values > 1e-3) & ((gv(g) - gv(i)).abs().max(-1).values > 1e-3)
+        i, g = i[new][:N], g[new][:N]
+        if len(i) >= 32:
+            rows.append(row(f"own episode, {d} decisions ahead", i, g))
+    i = data.start[torch.randint(len(data.start), (N,))]
+    g = torch.randint(st.num_states, (N,))
+    for name, keep in (("random state, another task", task[i] != task[g]),
+                       ("random state, same task, another episode", (task[i] == task[g]) & (st.ep_of[i] != st.ep_of[g]))):
+        if int(keep.sum()) >= 32:
+            rows.append(row(name, i[keep], g[keep]))
+    done = torch.cat([data.batch(256, "cpu")["done"].float().flatten() for _ in range(8)]).mean().item()
+    print(f"share of training goals already reached at s_t (exact match): {done:.3f}")
+    save_json(dict(step=ck.get("step"), rows=rows, done_share=done), runs_dir("zilot") / "diagnose.json")
 
 
 # --------------------------------------------------------------------------- goals
@@ -408,7 +468,7 @@ def rollout(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["train", "rollout"])
+    ap.add_argument("cmd", choices=["train", "diagnose", "rollout"])
     ap.add_argument("--steps", type=int, default=300_000)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--n-steps", type=int, default=3)
@@ -429,7 +489,7 @@ def main() -> None:
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
-    train(args) if args.cmd == "train" else rollout(args)
+    {"train": train, "diagnose": diagnose, "rollout": rollout}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -227,6 +227,10 @@ case "$STAGE" in
   zilot_train) # 4.12a: ZILOT's goal-conditioned TD-MPC2 on planner + play + graded episodes (resumes)
     need_gpu
     python -m qap.week4.zilot train --steps "${ZILOT_STEPS:-300000}" ;;
+  zilot_diag)  # is ZILOT's value a time-to-goal? run before zilot_eval (minutes)
+    need_gpu
+    need "$R/zilot/model.pt"
+    python -m qap.week4.zilot diagnose ;;
   zilot_eval)  # 4.12b: ZILOT planning in IG-Sub scenes (and, oracle only, on the official lists)
     need_gpu
     need "$R/zilot/model.pt"
@@ -314,6 +318,18 @@ case "$STAGE" in
         --num-episodes 10 --num-envs 1 \
         $(ig_eval_args "$CFG/human_test_config_${split}.json" "$CFG/sim_test_config_${split}.json")
     done ;;
+  ig_check)   # IG's own evaluator on CHECK_ENVS (space separated ids), to cross-check IG-Sub scores; not in the table
+    need_gpu
+    need_ckpt
+    [[ $METHOD == xskill || $METHOD == rhyme ]] && xskill_env
+    out=$W4/baselines/ig_${METHOD}/check
+    mkdir -p "$out"
+    printf '%s\n' ${CHECK_ENVS:-L0_TwoRobotPourKetchupFries-v1 L2_TwoRobotPourKetchupFries-v1 L0_TwoRobotTransFood-v1} > "$out/check_env_list.txt"
+    python -m qap.week4.ig_graded --write-configs
+    # shellcheck disable=SC2046
+    python -m qap.week4.ig_graded --method "$METHOD" --official --shader "$SHADER" -- \
+      --eval-config "$out/check_env_list.txt" --output-dir "$out" --num-episodes 10 --num-envs 1 \
+      $(ig_eval_args "$W4/baselines/ig_configs/human_igsub.json" "$W4/baselines/ig_configs/sim_igsub.json") ;;
   table)      # 4.11: main results table (CPU, seconds)
     python -m qap.week4.table ;;
   *)
