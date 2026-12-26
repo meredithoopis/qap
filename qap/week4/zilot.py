@@ -14,7 +14,8 @@ Here: our data, observation / goal spaces, actions and the two goal mappings.
                [-1, 1]; executed by moving the targets linearly over the K steps
   training     reward-free: planner + play + graded episodes (held-out scenes excluded, as for
                d_theta / AWR), hindsight goals: 60% future (geometric, gamma 0.985, in decisions),
-               20% next state, 20% random state; value_scale = 125 decisions
+               20% next state, 20% random state; value_scale = 125 decisions. TD targets use the
+               data's next action (see zilot_model.py: the original target collapsed on our data)
   goals        16 goal-space states, the first one being the start:
                  oracle  the IG motion planner run on the evaluation scene itself (outcome-blind,
                          cached); ZILOT's "oracle": the expert trajectory in the agent's goal space
@@ -112,7 +113,10 @@ class Data:
         self.glo, self.ghi = torch.tensor(self.stats["grip_lo"]), torch.tensor(self.stats["grip_hi"])
 
     def _raw_delta(self, i):
-        a = self.st.action[i + K - 1].clone()                                # target at the last sub-step
+        st = self.st
+        # target at the last sub-step; the last state of an episode has no action: the final target (hold)
+        final = st.ep_start[st.ep_of[i]] + st.ep_len[st.ep_of[i]] - 2
+        a = st.action[torch.minimum(i + K - 1, final)].clone()
         q = self.st.robot[i]
         for arm in (0, 1):
             a[:, arm * 8: arm * 8 + 7] -= q[:, arm, :7]
@@ -156,7 +160,7 @@ class Data:
         goal = gv(gi).view(self.n + 1, B, -1)
         done = ((ag[:-1] - goal[:-1]).abs().max(-1).values <= 1e-6)[..., None]
         next_done = ((ag[1:] - goal[:-1]).abs().max(-1).values <= 1e-6)[..., None]
-        act = torch.stack([self.norm_action(idx[t]) for t in range(self.n)])
+        act = torch.stack([self.norm_action(idx[t]) for t in range(self.n + 1)])     # [T+1, B, A]
         return dict(obs=obs.to(device), ag=ag.to(device), goal=goal.to(device), done=done.to(device),
                     next_done=next_done.to(device), action=act.to(device))
 
@@ -175,9 +179,16 @@ def train(args) -> None:
     run = runs_dir("zilot")
     path = run / "model.pt"
     ck = torch.load(str(path), map_location="cpu", weights_only=False) if path.exists() else None
+    if ck and ck.get("td_action", "policy") != args.td_action:        # another training target: start afresh
+        old = ck.get("td_action", "policy")
+        for f in (path, run / "log.jsonl", run / "diagnose.json"):
+            if f.exists():
+                f.replace(f.with_name(f"{f.stem}_td_{old}{f.suffix}"))
+        print(f"checkpoint with td_action={old} set aside; training from scratch", flush=True)
+        ck = None
     data = Data(store, args.n_steps, args.gamma, stats=ck["stats"] if ck else None)
     model = WorldModel(OBS_DIM, GOAL_DIM, ACT_DIM, value_scale=args.budget // K).to(device)
-    tr = Trainer(model)
+    tr = Trainer(model, td_action=args.td_action)
     step0 = 0
     if ck:
         model.load_state_dict(ck["state_dict"])
@@ -189,7 +200,8 @@ def train(args) -> None:
     log = open(run / "log.jsonl", "a")
     t0 = time.time()
     print(f"zilot: {len(store.metas)} episodes, {store.num_states} states, {len(data.start)} sequences, "
-          f"obs {OBS_DIM}, goal {GOAL_DIM}, value_scale {model.value_scale:.0f}, device {device}", flush=True)
+          f"obs {OBS_DIM}, goal {GOAL_DIM}, value_scale {model.value_scale:.0f}, td_action {args.td_action}, "
+          f"device {device}", flush=True)
     for step in range(step0 + 1, args.steps + 1):
         info = tr.update(data.batch(args.batch, device))
         if step % 1000 == 0 or step == step0 + 1:
@@ -198,7 +210,7 @@ def train(args) -> None:
             log.flush()
             print(json.dumps(rec), flush=True)
         if step % args.save_every == 0 or step == args.steps:
-            save_model(path, model, dict(stats=data.stats, step=step, K=K, opt=tr.opt.state_dict(),
+            save_model(path, model, dict(stats=data.stats, step=step, K=K, td_action=args.td_action, opt=tr.opt.state_dict(),
                                          pi_opt=tr.pi_opt.state_dict(), v_opt=tr.v_opt.state_dict()))
     print(f"done -> {path}")
 
@@ -240,7 +252,8 @@ def diagnose(args) -> None:
         print(json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in rec.items()}), flush=True)
         return rec
 
-    print(f"step {ck.get('step')}, {len(task_ids)} tasks, value_scale {model.value_scale:.0f}", flush=True)
+    print(f"step {ck.get('step')}, td_action {ck.get('td_action', 'policy')} (with 'data' the policy is "
+          f"untrained: ignore the policy columns), {len(task_ids)} tasks, value_scale {model.value_scale:.0f}", flush=True)
     rows, N = [], 4096
     for d in (1, 2, 4, 8, 16, 32, 64):
         i = data.start[torch.randint(len(data.start), (N * 16,))]
@@ -474,6 +487,8 @@ def main() -> None:
     ap.add_argument("--n-steps", type=int, default=3)
     ap.add_argument("--gamma", type=float, default=0.985,
                     help="geometric future-goal offset, in decisions (ZILOT: 0.975 at episode length 50, 0.99 at 200)")
+    ap.add_argument("--td-action", choices=["data", "policy"], default="data",
+                    help="next action in the TD target: the data's (ours) or the policy's (ZILOT's original)")
     ap.add_argument("--max-episodes", type=int, default=None)
     ap.add_argument("--obj-dtype", default="float32", help="float16 halves the store's memory")
     ap.add_argument("--save-every", type=int, default=10_000)

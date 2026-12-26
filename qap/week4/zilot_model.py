@@ -14,6 +14,10 @@ Ported from martius-lab/zilot (MIT, (c) 2024 Autonomous Learning Group), which a
     -OT(predicted + past states, goal sequence) with cost clip(-V / value_scale, 0, 1),
     log-domain Sinkhorn eps 0.02 and 500 iterations, goals out of reach of the plan dropped by
     the cumulative goal-to-goal time from Vg.
+One change (Trainer.td_action = "data", the default): the TD target evaluates the next state at the
+action the data took there, not at the policy's action. On our data the policy moved to the corners
+of the action box, where Q is not trained, and every value stayed near 0 (diagnosed 2026-12-26).
+"policy" is the original target. The planner never uses the policy, so with "data" it is not trained.
 Not ported: the decoders (visualisation, the ZILOT-h ablation), torchrl buffers, Hydra.
 """
 
@@ -200,8 +204,10 @@ class Trainer:
 
     def __init__(self, model: WorldModel, lr: float = 3e-4, enc_lr_scale: float = 0.3, rho: float = 0.5,
                  tau: float = 0.01, grad_clip: float = 20.0, consistency_coef: float = 20.0,
-                 reward_coef: float = 0.1, value_coef: float = 0.1, entropy_coef: float = 1e-4):
-        self.m = model
+                 reward_coef: float = 0.1, value_coef: float = 0.1, entropy_coef: float = 1e-4,
+                 td_action: str = "data"):
+        assert td_action in ("data", "policy")
+        self.m, self.td_action = model, td_action
         enc = list(model._encoder.parameters()) + list(model._goal_encoder.parameters())
         enc_ids = {id(p) for p in enc}
         main = [p for n, p in model.named_parameters()
@@ -215,20 +221,21 @@ class Trainer:
         self.cc, self.rc, self.vc, self.ec = consistency_coef, reward_coef, value_coef, entropy_coef
 
     @torch.no_grad()
-    def td_target(self, next_z, zg, done, next_done):
+    def td_target(self, next_z, zg, done, next_done, next_action):
         m = self.m
         r = -torch.ones_like(done, dtype=torch.float32)
-        _, a, _ = m.pi(next_z, zg)
+        a = next_action if self.td_action == "data" else m.pi(next_z, zg)[1]
         td = r + m.Q(next_z, a, zg, target=True, return_type="min")
         td = torch.where(next_done, r, td)
         td = torch.where(done, torch.zeros_like(td), td)
         return td.clamp(-m.value_scale, 0.0)
 
     def update(self, b: Dict[str, torch.Tensor]) -> Dict[str, float]:
-        """b: obs [T+1, B, O], ag [T+1, B, G], goal [T+1, B, G] (one goal per time step), action [T, B, A],
+        """b: obs [T+1, B, O], ag [T+1, B, G], goal [T+1, B, G] (one goal per time step), action [T+1, B, A],
         done / next_done [T, B, 1] (bool): achieved goal of s_t / s_{t+1} equals goal_t."""
         m = self.m
-        T = b["action"].shape[0]
+        T = b["done"].shape[0]
+        action = b["action"][:T]
         m.train()
         w = torch.tensor([self.rho ** t for t in range(T + 1)], device=b["obs"].device)
         wT = w[:T].view(T, 1, 1)
@@ -236,17 +243,17 @@ class Trainer:
             next_z = m.encode(b["obs"][1:])
             all_zg = m.encode_goal(b["goal"])
             zag = m.encode_goal(b["ag"][:-1])
-            td = self.td_target(next_z, all_zg[:-1], b["done"], b["next_done"])
+            td = self.td_target(next_z, all_zg[:-1], b["done"], b["next_done"], b["action"][1:])
         zs = [m.encode(b["obs"][0])]
         cons = 0.0
         for t in range(T):
-            zs.append(m.next(zs[-1], b["action"][t]))
+            zs.append(m.next(zs[-1], action[t]))
             cons = cons + w[t] * F.mse_loss(zs[-1], next_z[t])
         zs = torch.stack(zs)                                             # [T+1, B, L]
         _zs = zs[:-1]
         zg = m.encode_goal(b["goal"][:-1])
-        qs = m.Q(_zs, b["action"], zg, return_type="all")                # [Q, T, B, bins]
-        rew = m.reward(_zs, b["action"], zg)
+        qs = m.Q(_zs, action, zg, return_type="all")                # [Q, T, B, bins]
+        rew = m.reward(_zs, action, zg)
         # .mean() already averages over the T steps, as the 1 / n_steps factors of the original
         cons = cons / T
         rew_loss = (m.two_hot.loss(rew, -1.0 + b["done"].float()) * wT).mean()
@@ -257,16 +264,17 @@ class Trainer:
         gn = nn.utils.clip_grad_norm_([p for g in self.opt.param_groups for p in g["params"]], self.clip)
         self.opt.step()
 
-        # policy prior, on all T + 1 latents
-        zd = zs.detach()
-        _, a, logp = m.pi(zd, all_zg)
-        q = m.Q(zd, a, all_zg, return_type="avg")
-        self.scale.update(q[0])
-        pi_loss = ((self.ec * logp - self.scale(q)).mean(dim=(1, 2)) * w).mean()
-        self.pi_opt.zero_grad(set_to_none=True)
-        pi_loss.backward()
-        nn.utils.clip_grad_norm_(m._pi.parameters(), self.clip)
-        self.pi_opt.step()
+        pi_loss = 0.0
+        if self.td_action == "policy":                                   # policy prior, on all T + 1 latents
+            zd = zs.detach()
+            _, a, logp = m.pi(zd, all_zg)
+            q = m.Q(zd, a, all_zg, return_type="avg")
+            self.scale.update(q[0])
+            pi_loss = ((self.ec * logp - self.scale(q)).mean(dim=(1, 2)) * w).mean()
+            self.pi_opt.zero_grad(set_to_none=True)
+            pi_loss.backward()
+            nn.utils.clip_grad_norm_(m._pi.parameters(), self.clip)
+            self.pi_opt.step()
 
         # Vg(achieved goal_t, goal_t) and V(z_t, goal_t) fit the TD targets
         zd, zgd = _zs.detach(), zg.detach()

@@ -652,7 +652,11 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
   - Output: `runs/zilot/model.pt`, saved every 10k steps; a rerun resumes from it.
   - `log.jsonl` holds the losses. 20% of the goals are random states, mostly unreachable (value
     near −125), so `td_mean` should go well below −10. If it stays near −3, the values are too high.
-  - Before `zilot_eval`, run `STAGE=zilot_diag` (minutes). V should be about −d for goals d decisions
+  - TD targets use the data's next action instead of the learned policy's (`--td-action data`).
+    With ZILOT's original target the policy left the data (97% of its actions at the limits) and V
+    reached only −3.9 for goals 64 decisions ahead and −8.9 for another task's states.
+    That checkpoint is set aside as `model_td_policy.pt` when training starts again.
+  - `zilot_train` ends with this check; `STAGE=zilot_diag` repeats it (minutes). V should be about −d for goals d decisions
     ahead and near −125 for random states of another task.
 - **Planning:** iCEM (horizon 16, population 512, 4 iterations) maximises −OT between the
   visited and predicted states and the goals. The cost is clip(−V / 125, 0, 1); Sinkhorn uses
@@ -674,6 +678,7 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
   "ZILOT (naive goals)", used like the other realise-all baselines.
 - **Table notes:**
   - Trained for 300k steps instead of 1M.
+  - Values are learned with in-data TD targets, not ZILOT's policy targets, which collapsed on our data.
   - Decisions every 4 control steps.
   - The oracle goals come from the planner, so an oracle row on a scene where the planner fails
     (for example G4) follows a failed trajectory.

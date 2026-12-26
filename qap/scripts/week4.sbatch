@@ -226,7 +226,8 @@ case "$STAGE" in
     python -m qap.week4.state_bc rollout --kind "$KIND" --mode igsub --splits calib --procs "$PROCS" --device cpu ;;
   zilot_train) # 4.12a: ZILOT's goal-conditioned TD-MPC2 on planner + play + graded episodes (resumes)
     need_gpu
-    python -m qap.week4.zilot train --steps "${ZILOT_STEPS:-300000}" ;;
+    python -m qap.week4.zilot train --steps "${ZILOT_STEPS:-300000}"
+    python -m qap.week4.zilot diagnose ;;
   zilot_diag)  # is ZILOT's value a time-to-goal? run before zilot_eval (minutes)
     need_gpu
     need "$R/zilot/model.pt"
