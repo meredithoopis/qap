@@ -674,8 +674,18 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
 - **Output:** `week4/baselines/zilot_{oracle,naive}/igsub.json` (oracle also `official.json`).
   The fields are `success`, `steps`, `goal_frac` (ZILOT's share of goals reached in order;
   reached means every moving slot is within 5 cm and its open fraction within 0.25), and
-  `planner_success` or `clip`. In the table the rows are "ZILOT (oracle goals)" and
+  `planner_success` or `clip`. `goal_frac` is not 0 for a robot that does nothing: the goals before the planner
+  first moves an object (about 0.25 in PlaceBookBookcase) already hold at the start. `obj_move` is the largest
+  object motion in metres (runs after 2026-12-27). In the table the rows are "ZILOT (oracle goals)" and
   "ZILOT (naive goals)", used like the other realise-all baselines.
+- **Check** (`STAGE=zilot_check`, GPU): the first oracle results had 0 successes and the objects did not move.
+  The check runs two G0 scenes per val / test task and writes `runs/zilot/check.json`, never the results.
+  It prints three tables:
+  1. *Interface:* the motion planner's actions replayed `raw` and `encoded` as ZILOT sends them. `raw` failing
+     means the reset does not reproduce the scene. Only `encoded` failing means our action space is the problem.
+  2. *Planning:* predicted and reached OT cost of the expert's actions and of ZILOT's plan, next to standing
+     still. A plan predicted better than the expert but reached no better than standing still exploits model errors.
+  3. *Closed loop:* whole episodes with ZILOT's sampling and with smaller arm actions (`small`, std 0.2).
 - **Table notes:**
   - Trained for 300k steps instead of 1M.
   - Values are learned with in-data TD targets, not ZILOT's policy targets, which collapsed on our data.

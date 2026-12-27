@@ -29,6 +29,12 @@ directly. Saved to $QAP_DATA_ROOT/week3/costs/<task>/<grade>/s<seed>.npz:
 --tag T writes to week3/costs_<T>/ instead (graph sweep); evaluate reads the same folder with
 --costs-tag T (or QAP_COSTS_TAG). Per task, the log reports how many scenes have a graph path
 for each hop (s0 -> W, W -> G, s0 -> W -> G), to show where a disconnected graph breaks.
+
+Week 5 ablation options (qap/week5/runs.py lists the runs):
+  --members 0 2     use only these ensemble members (one member: no pessimism, price = its distance)
+  --sym avg|min     symmetrise all pairs before the graph is built: (d(u,v) + d(v,u)) / 2, or the min
+  --play-frac f     only the first fraction f of each scene's play states (graph nodes and entry states)
+  --light           save D_knn_pess, n_w, n_g and g_grade only (~15 MB per run instead of ~100)
 """
 
 from __future__ import annotations
@@ -92,6 +98,21 @@ def _part(sc: Dict, prefix: str, idx=None) -> Dict[str, np.ndarray]:
     return out
 
 
+def trim_play(sc: Dict, frac: float) -> Dict:
+    """Scene with only the first `frac` of its recorded play (less exploration time)."""
+    n = int(round(frac * len(sc["play_robot"])))
+    keep = sc["play_onset_idx"] < n
+    out = dict(sc)
+    for k in ("robot", "obj", "events", "success"):
+        out[f"play_{k}"] = sc[f"play_{k}"][:n]
+    out["play_onset_idx"], out["play_onset_obj"] = sc["play_onset_idx"][keep], sc["play_onset_obj"][keep]
+    return out
+
+
+def symmetrise(D: np.ndarray, how: str) -> np.ndarray:
+    return (D + D.T) / 2 if how == "avg" else np.minimum(D, D.T)
+
+
 def target_objects(scenes: Dict[str, Dict[int, Dict]]) -> Dict[str, int]:
     """grade -> object index of the affordance (mode over successful attempts)."""
     out = {}
@@ -143,9 +164,14 @@ def build_scene(ens, unit, device, task: str, grade: str, seed: int, scenes: Dic
     P = _part(sc, "play", take)
     S = {k: np.concatenate([s0[k], W[k], G[k], P[k]]) for k in KEYS}
     pess, mean = pairwise(ens, S, device, unit, kappa=args.kappa)
+    if args.sym != "none":
+        pess, mean = symmetrise(pess, args.sym), symmetrise(mean, args.sym)
     dmax = default_dmax(pess, args.dmax_q) if args.dmax == "auto" else float(args.dmax)
     core = np.arange(n_core)
     out = dict(n_w=n_w, n_g=n_g, n_nodes=len(S["robot"]), dmax=dmax, g_grade=g_grade.astype("U2"))
+    if args.light:
+        out["D_knn_pess"] = compact_matrix(pess, core, "knn", k=args.k, d_max=dmax).astype(np.float32)
+        return out
     # states of the core nodes [s0, W, G]: the learned executor (Week 4) uses the chosen w and g as subgoals
     for k in KEYS:
         out[f"nodes_{k}"] = S[k][:n_core]
@@ -169,12 +195,18 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--tag", default=None, help="write to week3/costs_<tag> (graph sweep)")
+    ap.add_argument("--members", type=int, nargs="+", default=None, help="ensemble members to use (default all)")
+    ap.add_argument("--sym", choices=["none", "avg", "min"], default="none")
+    ap.add_argument("--play-frac", type=float, default=1.0)
+    ap.add_argument("--light", action="store_true")
     args = ap.parse_args()
     if args.tag is not None:
         os.environ["QAP_COSTS_TAG"] = args.tag
     print(f"k={args.k} dmax={args.dmax} dmax_q={args.dmax_q} -> {costs_dir()}", flush=True)
 
     ens, unit = load_distance(args.ckpt, args.device)
+    if args.members is not None:
+        ens.members = torch.nn.ModuleList([ens.members[i] for i in args.members])
     print(f"distance {args.ckpt} ({len(ens)} members), {unit:.4f} units per transition", flush=True)
     root = bank_dir()
     tasks = args.tasks or sorted(p.name for p in root.iterdir() if p.is_dir())
@@ -188,6 +220,8 @@ def main() -> None:
             for f in sorted(gdir.glob("s*.npz")):
                 sc = load_scene(f)
                 if sc is not None:
+                    if args.play_frac < 1:
+                        sc = trim_play(sc, args.play_frac)
                     scenes[gdir.name][int(sc["meta"]["seed"])] = sc
         targets = target_objects(scenes)
         print(f"{task}: grades {sorted(scenes)}, target objects {targets}", flush=True)
@@ -216,7 +250,8 @@ def main() -> None:
                 print(f"    {grade} graph paths on {c['n']} feasible scenes: s0->W {c['s0_w']}, W->G {c['w_g']}, "
                       f"s0->W->G {c['full']}", flush=True)
     save_json(dict(ckpt=str(args.ckpt), unit=unit, k=args.k, dmax=args.dmax, dmax_q=args.dmax_q, nmax=args.nmax,
-                   wmax=args.wmax, gmax=args.gmax, kappa=args.kappa), costs_dir() / "config.json")
+                   wmax=args.wmax, gmax=args.gmax, kappa=args.kappa, members=args.members, sym=args.sym,
+                   play_frac=args.play_frac, light=args.light), costs_dir() / "config.json")
     print(f"wrote {n} scene cost files to {costs_dir()}")
 
 

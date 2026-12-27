@@ -31,6 +31,7 @@
 #     sbatch -J w4_ig_act_o  --export=ALL,STAGE=ig_official,METHOD=act qap/scripts/week4.sbatch
 #     (same with METHOD=dp and METHOD=xskill; METHOD=rhyme after xskill: it reuses XSkill's stage 1)
 #     sbatch -J w4_zilot     --export=ALL,STAGE=zilot_train                qap/scripts/week4.sbatch   # resumable
+#     sbatch -J w4_zilot_chk --export=ALL,STAGE=zilot_check                qap/scripts/week4.sbatch   # model vs simulator
 #     sbatch -J w4_zilot_o   --export=ALL,STAGE=zilot_eval,MAPPING=oracle  qap/scripts/week4.sbatch   # IG-Sub + official
 #     sbatch -J w4_zilot_n   --export=ALL,STAGE=zilot_eval,MAPPING=naive   qap/scripts/week4.sbatch   # IG-Sub only
 #   table (CPU)
@@ -232,6 +233,10 @@ case "$STAGE" in
     need_gpu
     need "$R/zilot/model.pt"
     python -m qap.week4.zilot diagnose ;;
+  zilot_check) # why does ZILOT not move the objects? model and planner against the simulator
+    need_gpu
+    need "$R/zilot/model.pt"
+    python -m qap.week4.zilot_check --scenes "${ZILOT_SCENES:-2}" --procs "${ZILOT_PROCS:-8}" ;;
   zilot_eval)  # 4.12b: ZILOT planning in IG-Sub scenes (and, oracle only, on the official lists)
     need_gpu
     need "$R/zilot/model.pt"

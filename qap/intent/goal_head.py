@@ -31,6 +31,7 @@ those tasks:
     python -m qap.intent.goal_head --contexts 3 [--steps 20000] [--q-cal 0.9] [--eval-only] [--device cuda]
 
 Output: $QAP_DATA_ROOT/runs/goal_head_c<n>/ckpt.pt and week3/goalhead/goal_head_c<n>.json
+(--seed s > 0 adds _s<s> to both names)
 """
 
 from __future__ import annotations
@@ -390,7 +391,7 @@ def main() -> None:
     sp = split_tasks()
     held = set(sp["test"]) | set(sp["calibration"])
     train_tasks = sorted(set(C["task"]) - held)
-    name = f"goal_head_c{args.contexts}"
+    name = f"goal_head_c{args.contexts}" + (f"_s{args.seed}" if args.seed else "")
     ck = runs_dir(name) / "ckpt.pt"
     if args.eval_only:
         if not ck.exists():

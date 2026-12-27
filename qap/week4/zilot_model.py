@@ -334,12 +334,16 @@ def colored_noise(beta: float, shape, device):
 class ICEM:
     def __init__(self, horizon: int, act_dim: int, device, population: int = 512, elite_ratio: float = 0.01,
                  iterations: int = 4, alpha: float = 0.1, keep_elite_frac: float = 1.0, noise_beta: float = 2.0,
-                 lb: float = -1.0, ub: float = 1.0):
+                 lb: float = -1.0, ub: float = 1.0, init_std=None):
+        """init_std: std of the first iteration's samples, a number or one per action dimension
+        (None: a quarter of the action range, as in ZILOT)."""
         self.H, self.A, self.dev = horizon, act_dim, device
         self.pop, self.iters, self.alpha, self.beta = population, iterations, alpha, noise_beta
         self.n_elite = max(1, math.ceil(population * elite_ratio))
         self.n_keep = math.ceil(keep_elite_frac * self.n_elite)
         self.lb, self.ub = lb, ub
+        std = (ub - lb) / 4 if init_std is None else init_std
+        self.var0 = torch.as_tensor(std, dtype=torch.float32, device=device).expand(act_dim).pow(2)
         self.reset()
 
     def reset(self):
@@ -348,7 +352,7 @@ class ICEM:
     @torch.no_grad()
     def optimize(self, objective) -> torch.Tensor:
         mu = torch.full((self.H, self.A), (self.lb + self.ub) / 2, device=self.dev)
-        var = torch.full((self.H, self.A), ((self.ub - self.lb) ** 2) / 16, device=self.dev)
+        var = self.var0.expand(self.H, self.A).clone()
         best, best_v = None, -float("inf")
         for i in range(self.iters):
             noise = colored_noise(self.beta, (self.pop, self.A, self.H), self.dev).transpose(1, 2)
@@ -370,6 +374,7 @@ class ICEM:
             mu = self.alpha * mu + (1 - self.alpha) * elite.mean(0)
             var = self.alpha * var + (1 - self.alpha) * elite.var(0, unbiased=False)
             self.kept = elite
+        self.best_value = best_v
         return best
 
 
@@ -402,8 +407,9 @@ class ZILOTPlanner:
         return torch.stack(zs, 1)
 
     @torch.no_grad()
-    def act(self, obs: torch.Tensor) -> torch.Tensor:
-        z = self.m.encode(obs[None])[0]
+    def observe(self, obs: torch.Tensor) -> None:
+        """Add a visited state (once per decision) and set up the objective from there."""
+        z = self.z = self.m.encode(obs[None])[0]
         v_now = self.m.V(z[None].expand(len(self.g), -1), self.g).squeeze(-1)
         if self.v is None:
             self.v = v_now[None]
@@ -411,28 +417,34 @@ class ZILOTPlanner:
         else:
             self.v = torch.cat([self.v, v_now[None]], 0)
         k = self.v.shape[0] - 1                                # decisions taken so far
-        H, vs = self.H, self.m.value_scale
+        H = self.H
         reach = k + H
         g_mask = (self.g_time < reach).roll(1, 0)
         g_mask[0] = True
-        g = self.g[g_mask]
-        Tm = g.shape[0]
-        H_trunc = int(math.floor(max(1.0, min(H, float(self.g_time[-1]) - k))))
-        psi_g = self.m._V_psi(g)
+        self.v_past = self.v[:, g_mask]
+        self.n_mass = k + int(math.floor(max(1.0, min(H, float(self.g_time[-1]) - k))))
+        self.psi_g = self.m._V_psi(self.g[g_mask])
 
-        def objective(act):
-            B = act.shape[0]
-            f = self._rollout(z, act)                                       # [B, H, L]
-            v_fg = torch.einsum("bhd,td->bht", self.m._V_phi(f), psi_g)     # = V(f, g), [B, H, Tm]
-            c = torch.cat([self.v[:, g_mask][None].expand(B, -1, -1), v_fg], 1)
-            c = (c.neg().clamp_min(0.0) / vs).clamp(0.0, 1.0)
-            a = torch.zeros(B, c.shape[1], device=c.device)                  # k + 1 visited + H predicted
-            a[:, : k + H_trunc] = 1.0 / (k + H_trunc)
-            b = torch.full((Tm,), 1.0 / Tm, device=c.device)
-            cost, _ = sinkhorn_log(a, b, c, self.eps, self.iters)
-            return -cost
+    @torch.no_grad()
+    def cost(self, f: torch.Tensor) -> torch.Tensor:
+        """OT cost of the visited states followed by the latents f [B, H, L]: [B], in units of value_scale."""
+        B, Tm = f.shape[0], self.psi_g.shape[0]
+        v_fg = torch.einsum("bhd,td->bht", self.m._V_phi(f), self.psi_g)    # = V(f, g), [B, H, Tm]
+        c = torch.cat([self.v_past[None].expand(B, -1, -1), v_fg], 1)
+        c = (c.neg().clamp_min(0.0) / self.m.value_scale).clamp(0.0, 1.0)
+        a = torch.zeros(B, c.shape[1], device=c.device)                      # k + 1 visited + H predicted
+        a[:, : self.n_mass] = 1.0 / self.n_mass
+        b = torch.full((Tm,), 1.0 / Tm, device=c.device)
+        return sinkhorn_log(a, b, c, self.eps, self.iters)[0]
 
-        return self.opt.optimize(objective)[0]
+    @torch.no_grad()
+    def plan(self) -> torch.Tensor:
+        """Best action sequence [H, A] from the last observed state; its predicted cost is -opt.best_value."""
+        return self.opt.optimize(lambda act: -self.cost(self._rollout(self.z, act)))
+
+    def act(self, obs: torch.Tensor) -> torch.Tensor:
+        self.observe(obs)
+        return self.plan()[0]
 
 
 def save_model(path, model: WorldModel, extra: Dict) -> None:

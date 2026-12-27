@@ -14,6 +14,10 @@ Diagnostic per step: precision = share of G_j that are success states of the sce
 -> week4/costs_perceived_<pool>/<task>/<grade>/s<seed>__<clip>.npz   (same keys as week3/costs)
 
     python -m qap.week4.perceived --ckpt $R/tmd_iqe_k5/ckpt.pt --goal-ckpt $R/goal_head_c3/ckpt.pt [--pool bank]
+
+Week 5 (contexts per task): --tag T writes to costs_perceived_<pool>_<T>/, --recode computes the
+clip codes with --goal-ckpt from the stored object tokens (the tokens files hold the codes of the
+c3 goal head), and --light keeps only what the labels need.
 """
 
 from __future__ import annotations
@@ -103,6 +107,9 @@ def build(ens, unit, model, device, st: Dict, scenes, targets, code_end, code_st
     out = dict(n_w=n_w, n_g=n_g, n_nodes=len(S["robot"]), dmax=dmax, g_grade=tags[sel].astype("U4"),
                g_success=succ[sel], n_candidates=len(tags), n_pass=len(ok),
                precision=float(succ[sel].mean()) if n_g else np.nan)
+    if args.light:
+        out["D_knn_pess"] = compact_matrix(pess, core, "knn", k=args.k, d_max=dmax).astype(np.float32)
+        return out
     for stat, D in (("pess", pess), ("mean", mean)):
         out[f"D_direct_{stat}"] = compact_matrix(D, core, "direct").astype(np.float32)
         out[f"D_knn_{stat}"] = compact_matrix(D, core, "knn", k=args.k, d_max=dmax).astype(np.float32)
@@ -125,9 +132,12 @@ def main() -> None:
     ap.add_argument("--gmax", type=int, default=48)
     ap.add_argument("--kappa", type=float, default=1.0)
     ap.add_argument("--splits", nargs="+", default=["calib", "val", "test"])
+    ap.add_argument("--tag", default=None, help="write to costs_perceived_<pool>_<tag>")
+    ap.add_argument("--recode", action="store_true", help="clip codes from --goal-ckpt instead of the tokens file")
+    ap.add_argument("--light", action="store_true", help="save D_knn_pess and the diagnostics only")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
-    from qap.intent.goal_head import load_goal_head
+    from qap.intent.goal_head import encode, load_goal_head
 
     ens, unit = load_distance(args.ckpt, args.device)
     model = load_goal_head(args.goal_ckpt, args.device)
@@ -141,7 +151,7 @@ def main() -> None:
     by_task: Dict[str, List[str]] = defaultdict(list)
     for k, st in steps.items():
         by_task[st["task"]].append(k)
-    out_root = perceived_dir(args.pool)
+    out_root = perceived_dir(f"{args.pool}_{args.tag}" if args.tag else args.pool)
     print(f"{len(steps)} (scene, clip) pairs, pool {args.pool} -> {out_root}", flush=True)
     t0, n, missing = time.time(), 0, 0
     prec = defaultdict(list)
@@ -160,7 +170,8 @@ def main() -> None:
                 missing += 1
                 continue
             with np.load(tok) as z:
-                code = z["code"]
+                code = encode(model, z["obj"], np.repeat(z["cat"][None], len(z["obj"]), 0), args.device) \
+                    if args.recode else z["code"]
             r = build(ens, unit, model, args.device, st, scenes, targets, code[-1], code[0], args.pool, args,
                       np.random.default_rng(int(st["seed"])))
             if r is None:

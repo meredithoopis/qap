@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing as mp
+import os
 import time
 import traceback
 from collections import defaultdict
@@ -305,7 +306,9 @@ def oracle_goals(rec, solve, task: str, grade: str, seed: int) -> Dict:
     k = subsample(obj.shape[0])
     g = goal_vec(torch.from_numpy(obj[k]), torch.from_numpy(arr["events"][k].astype(np.float32))).numpy()
     p.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(p, goals=g, planner_success=ok)
+    tmp = p.with_name(f".{p.stem}.{os.getpid()}.npz")          # another process may be reading this scene
+    np.savez_compressed(tmp, goals=g, planner_success=ok)
+    os.replace(tmp, p)
     return dict(goals=g, planner_success=ok)
 
 
@@ -326,10 +329,44 @@ def naive_goals(clip: str, scene_cat: np.ndarray, s0_obj: np.ndarray) -> np.ndar
     return goal_vec(torch.from_numpy(obj), torch.zeros(len(k), len(EVENT_TYPES))).numpy()
 
 
+# --------------------------------------------------------------------------- actions in the simulator
+
+def encode_action(target: np.ndarray, q: np.ndarray, stats: Dict) -> np.ndarray:
+    """Joint targets [16] of a decision's last control step, seen from qpos q [2, 7] -> normalised action
+    before clipping (what Data.norm_action does for the training data)."""
+    a = np.asarray(target, np.float32).copy()
+    for arm in (0, 1):
+        a[arm * 8: arm * 8 + 7] -= q[arm]
+    a /= np.asarray(stats["scale"], np.float32)
+    glo, ghi = np.asarray(stats["grip_lo"], np.float32), np.asarray(stats["grip_hi"], np.float32)
+    a[list(GRIP)] = 2 * (np.asarray(target, np.float32)[list(GRIP)] - glo) / (ghi - glo) - 1
+    return a
+
+
+def decode_action(a: np.ndarray, q: np.ndarray, stats: Dict) -> np.ndarray:
+    """Normalised action [16] of one decision, seen from qpos q [2, 7] -> joint targets [K, 16]."""
+    d = np.clip(a, -1, 1) * np.asarray(stats["scale"], np.float32)
+    glo, ghi = np.asarray(stats["grip_lo"], np.float32), np.asarray(stats["grip_hi"], np.float32)
+    g = glo + (np.clip(a[list(GRIP)], -1, 1) + 1) / 2 * (ghi - glo)
+    tgt = np.empty((K, 16), np.float32)
+    for j in range(1, K + 1):
+        for arm in (0, 1):
+            tgt[j - 1, arm * 8: arm * 8 + 7] = q[arm] + j / K * d[arm * 8: arm * 8 + 7]
+            tgt[j - 1, arm * 8 + 7] = g[arm]
+    return tgt
+
+
+def moving_slots(goals: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """[16] bool: slots that move more than 2 cm along the goals (all slots of the scene if none does)."""
+    p = goals[:, :48].reshape(len(goals), NSLOT, 3)
+    mv = (np.linalg.norm(p - p[:1], axis=2).max(0) > 0.02) & mask
+    return mv if mv.any() else mask
+
+
 # --------------------------------------------------------------------------- rollouts
 
 def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], mapping: str, clips: Dict,
-                  budget: int, device) -> Dict:
+                  budget: int, device, planner_kw: Optional[Dict] = None) -> Dict:
     from qap.state.categories import CategoryVocab
     from qap.state.recorder import StateRecorder
     from qap.week4.zilot_model import ZILOTPlanner
@@ -337,9 +374,7 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
     env, level, solve = make()
     rec = StateRecorder(env, task=task, level=level)
     vocab = CategoryVocab()
-    planner = ZILOTPlanner(model)
-    scale = np.asarray(stats["scale"], np.float32)
-    glo, ghi = np.asarray(stats["grip_lo"], np.float32), np.asarray(stats["grip_hi"], np.float32)
+    planner = ZILOTPlanner(model, **(planner_kw or {}))
     keys = [f"panda_wristcam-{i}" for i in (0, 1)]
     out = {}
     for seed in seeds:
@@ -362,21 +397,18 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
                 extra["clip"] = clips[seed]
             gt = torch.as_tensor(goals, dtype=torch.float32, device=device)
             planner.reset(gt)
-            moving = np.linalg.norm(goals[:, :48].reshape(len(goals), NSLOT, 3) - goals[:1, :48].reshape(1, NSLOT, 3),
-                                    axis=2).max(0) > 0.02
-            moving = moving & m if (moving & m).any() else m
+            moving = moving_slots(goals, m)
             gptr, ok, t = 0, False, 0
+            # the start counts too: an object that falls or rolls right after the reset leaves the first
+            # goal before the first decision ends, and the in-order count would stay at 0
+            sg = goal_vec(torch.from_numpy(o), torch.from_numpy(ev)).numpy()
+            while gptr < len(goals) and reached(goals[gptr], sg, moving):
+                gptr += 1
+            p0, obj_move = None, 0.0                       # largest object motion (m) after the first decision
             while t < budget and not ok:
                 ob = obs_vec(*(torch.as_tensor(x)[None] for x in (robot, o, m, ev)))[0].to(device)
                 a = planner.act(ob).cpu().numpy()
-                d = np.clip(a, -1, 1) * scale
-                g = glo + (np.clip(a[list(GRIP)], -1, 1) + 1) / 2 * (ghi - glo)
-                q0 = robot[:, :7].copy()
-                for j in range(1, K + 1):
-                    tgt = np.empty(16, np.float32)
-                    for arm in (0, 1):
-                        tgt[arm * 8: arm * 8 + 7] = q0[arm] + j / K * d[arm * 8: arm * 8 + 7]
-                        tgt[arm * 8 + 7] = g[arm]
+                for tgt in decode_action(a, robot[:, :7], stats):
                     rec.step({keys[0]: tgt[:8], keys[1]: tgt[8:]})
                     t += 1
                     if bool(rec.unwrapped.evaluate()["success"].reshape(-1)[0].item()):
@@ -385,11 +417,13 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
                     if t >= budget:
                         break
                 robot, o, m, ev = state()
+                p0 = o[moving, :3].copy() if p0 is None else p0
+                obj_move = max(obj_move, float(np.linalg.norm(o[moving, :3] - p0, axis=1).max()))
                 sg = goal_vec(torch.from_numpy(o), torch.from_numpy(ev)).numpy()
                 while gptr < len(goals) and reached(goals[gptr], sg, moving):
                     gptr += 1
             rec.flush(Path("."), {}, save=False)
-            out[seed] = dict(success=ok, steps=t, goal_frac=gptr / len(goals), **extra)
+            out[seed] = dict(success=ok, steps=t, goal_frac=gptr / len(goals), obj_move=obj_move, **extra)
         except Exception as e:
             out[seed] = dict(error=f"{type(e).__name__}: {e}", traceback=traceback.format_exc(limit=3))
             try:

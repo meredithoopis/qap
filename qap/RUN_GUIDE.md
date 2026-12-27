@@ -428,7 +428,9 @@ tail -1 qap_runs/runs/qrl_iqe_k5/log.jsonl | python3 -c "import json,sys,datetim
   E[relu(d(s,s') − 1)²] ≤ ε² (ε = 0.25). Objective: −softplus(200 − d) with β = 0.01; tune
   `--softplus-offset` if distances saturate.
 - **Ensemble:** 5 members trained in lockstep on shared batches. Pessimistic price = mean + 1·std.
-- **Length:** 200k steps at batch 512. Training does not resume: a killed job starts over.
+- **Length:** 200k steps at batch 512. Since Week 5, training resumes: resubmit the same command and it
+  continues from `state.pt` (saved every 10k steps). Runs from before that have no `state.pt`; they are
+  never overwritten unless `--overwrite` is given.
 - **Output:** `$QAP_DATA_ROOT/runs/<run>_k5/{ckpt.pt,log.jsonl,config.json}`.
 - **TMD:** `objectives.TMD` is a state-only port of `impls/agents/tmd.py` (tmd-release):
   InfoNCE with logits −d/√dim, softmax over states per goal, and the LINEX backup
