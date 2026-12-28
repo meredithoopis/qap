@@ -450,12 +450,12 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
 
 
 def _job(job):
-    mapping, mode, task, where, seeds, clips, budget, device, std = job
+    mapping, mode, task, where, seeds, clips, budget, device, std, model_file = job
     from qap.common.envs import make_env, mp_solution
     from qap.scenes.graded import make_graded_env
     from qap.week4.zilot_model import load_model
 
-    model, ck = load_model(runs_dir("zilot") / "model.pt", device)
+    model, ck = load_model(runs_dir("zilot") / model_file, device)
     if mode == "igsub":
         def make():
             env, solve, spec = make_graded_env(task, where)
@@ -467,7 +467,7 @@ def _job(job):
         r = rollout_scene(model, ck["stats"], make, task, where, seeds, mapping, clips, budget, device,
                           planner_kw=arm_std(std))
         for v in r.values():
-            v.update(protocol=PROTOCOL, arm_std=std)
+            v.update(protocol=PROTOCOL, arm_std=std, model_step=int(ck["step"]))
     except Exception as e:
         r = {s: dict(error=f"{type(e).__name__}: {e}") for s in seeds}
     return mode, task, where, r
@@ -489,9 +489,10 @@ def igsub_scene_clips(splits) -> Dict[str, Dict[int, str]]:
 
 
 def set_aside(done: Dict, args, out_p: Path) -> Dict:
-    """Results of another protocol or sampling std go to <mode>_old.json; returns the ones to keep."""
+    """Results of another protocol, sampling std or model go to <mode>_old.json; returns the ones to keep."""
     def same(v) -> bool:
         return all(e.get("protocol") == PROTOCOL and e.get("arm_std") == args.arm_std
+                   and e.get("model_step") == args.model_step
                    for e in v.get("episodes", [v]) if "error" not in e)
 
     old = {k: v for k, v in done.items() if not same(v)}
@@ -501,7 +502,7 @@ def set_aside(done: Dict, args, out_p: Path) -> Dict:
         save_json([*prev, old], old_p)
         done = {k: v for k, v in done.items() if k not in old}
         save_json(done, out_p)
-        print(f"{len(old)} earlier results (other protocol / arm std) moved to {old_p}", flush=True)
+        print(f"{len(old)} earlier results (other protocol / arm std / model) moved to {old_p}", flush=True)
     return done
 
 
@@ -510,6 +511,10 @@ def rollout(args) -> None:
 
     if args.mapping == "naive" and args.mode == "official":
         raise SystemExit("naive goals need perceived tokens of the human clip: IG-Sub only")
+    ck = torch.load(str(runs_dir("zilot") / args.model), map_location="cpu", weights_only=False)
+    args.model_step = int(ck["step"])
+    del ck
+    print(f"model {args.model}, trained for {args.model_step} steps", flush=True)
     out_p = out_dir(args.mapping) / f"{args.mode}.json"
     done = set_aside(load_json(out_p) if out_p.exists() else {}, args, out_p)
     jobs = []
@@ -520,14 +525,14 @@ def rollout(args) -> None:
             for i in range(0, len(todo), args.chunk):
                 part = todo[i:i + args.chunk]
                 jobs.append((args.mapping, "igsub", task, grade, part, {s: sc[s] for s in part}, args.budget, args.device,
-                             args.arm_std))
+                             args.arm_std, args.model))
     else:
         for split, level, task, env_id in official_envs(args.lists):
             if env_id in done and not any("error" in e for e in done[env_id]["episodes"]):
                 continue
             jobs.append((args.mapping, "official", task, level,
                          list(range(args.official_seed0, args.official_seed0 + args.episodes)), {}, args.budget,
-                         args.device, args.arm_std))
+                         args.device, args.arm_std, args.model))
     print(f"zilot-{args.mapping} {args.mode}: {len(jobs)} jobs, arm std {args.arm_std}", flush=True)
     ctx = mp.get_context("spawn")
     t0 = time.time()
@@ -572,6 +577,7 @@ def main() -> None:
     ap.add_argument("--budget", type=int, default=500, help="control steps (value_scale = budget / K decisions)")
     ap.add_argument("--arm-std", type=float, default=0.5,
                     help="iCEM's initial sampling std of the arm joints (ZILOT: 0.5); choose it with zilot_check on val")
+    ap.add_argument("--model", default="model.pt", help="rollout: checkpoint file in runs/zilot/")
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--device", default="cuda")

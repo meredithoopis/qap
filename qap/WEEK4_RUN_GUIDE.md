@@ -608,12 +608,22 @@ task-labelled pairs. It needs XSkill's stage-1 encoder, so run it after step 13 
   - It writes `pairs/summary.json`, whose `same_task_rate` (with `chance_rate` beside it) is
     the share of chunks that retrieved a clip of the episode's own task. This is a diagnostic only.
   - It is resumable per repo. Once `summary.json` exists, the pairing step is skipped.
-- **Retrieval check** (`STAGE=rhyme_probe`, GPU, minutes): the first pairing (2026-12-28) found the right task for only
-  2.8% of the chunks (chance 2.1%). One suspect is IG's released code: the encoder is trained on frames resized to 144
-  and cropped to 112, but stage 2 and the evaluator resize to 224 before the same crop, so it sees the central half,
-  enlarged. The probe compares both sizes and also tests human-to-human and robot-to-robot retrieval. If 144 is clearly
-  better, `RHYME_RSIZE=144` retrieves at that size (pairs in `pairs_r144/`); the conditioning stays at stage 2's size.
-  The current `ig_rhyme/train/` must be moved away first, or stage 2 would resume the old run.
+- **Retrieval check** (`STAGE=rhyme_probe`, GPU, ~10 min): the first pairing (2026-12-28) found the right task for only
+  2.8% of the chunks (chance 2.1%). We suspected IG's frame sizes: the encoder is trained on frames resized to 144 and
+  cropped to 112, but stage 2 and the evaluator resize to 224 before the same crop. The probe (4 episodes of every L0
+  repo) ruled this out:
+
+  | Nearest clip has the same task (chance 0.02) | 224 (stage 2) | 144 (encoder training) |
+  |---|---|---|
+  | human -> other human clips | 1.000 | 1.000 |
+  | robot -> other robot episodes | 1.000 | 1.000 |
+  | robot -> human (RHyME) | 0.032 | 0.026 |
+  | robot -> human, domain means removed | 0.026 | 0.025 |
+
+  - The encoder tells tasks apart within a domain but does not align the human videos with the robot's. The matching
+    code and the frame size are not the cause, so RHyME keeps the first pairing (`RHYME_RSIZE` stays unset) and XSkill
+    is not retrained.
+  - Report the 2.8% next to RHyME's score: about 97% of its imagined demonstrations show another task.
 - **Stage 2:** IG's XSkill stage 2 with `rhyme_pairs=<pairs dir>` and
   `rhyme_paired_percent=$RHYME_PCT` (default 0.5).
   - That share of episodes is conditioned on its imagined demonstration and the rest on its own
@@ -697,10 +707,23 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
     before the fix (no `protocol: 2`) move to `<mode>_old.json` at the next `zilot_eval`.
   - Plans exploit the world model: predicted cost 1.9 decisions, reached 32.8, standing still 11.4 (from the reset).
     The expert's actions reach 6.4, so the objective itself rewards progress. These numbers include the bug above.
+- **What the second check found (2026-12-28, after the fix, 300k steps):**
+  - Our action space can do the tasks: `encoded` and `feedback` replays both succeed in 16/16 scenes (`encoded` was 6/16).
+  - Plans still exploit the world model. From the reset: ZILOT predicts 2.1 and reaches 23.2, standing still costs 11.4,
+    the expert reaches 6.4. Std 0.2 reaches 18.3 and std 0.1 reaches 11.3, which is no better than standing still.
+  - Closed loop on the calibration tasks: 1/18 with std 0.5, 0/18 with 0.2 and 0/18 with 0.1, so std 0.5 (ZILOT's own) stays.
+- **Training to ZILOT's 1M steps did not help** (third check, 2026-12-28; the 300k model is kept as `model_300k.pt`):
+  - Closed loop on the calibration tasks: 0/18 with std 0.5, 0/18 with 0.2 and 0/18 with 0.1.
+  - From the reset: ZILOT predicts 6.3 and reaches 40.8, standing still costs 16.7, the expert reaches 9.4. (Costs are in
+    each model's own values, so compare them within one check only.)
+- **Choice for the evaluation:** 300k steps and std 0.5, the only one of the six settings with a success on the
+  calibration tasks (1/18). One success is within noise of zero; the choice gives ZILOT the benefit of the doubt.
+  Run both `zilot_eval` jobs with `ZILOT_MODEL=model_300k.pt`. Results store `model_step`, and results of another model
+  move to `<mode>_old.json`.
 - **Sampling std:** choose it from the check on the calibration tasks only (most successes, then the lowest reached
   cost), then pass `ZILOT_ARM_STD=<std>` to both `zilot_eval` jobs. State the choice in the paper.
 - **Table notes:**
-  - Trained for 300k steps instead of 1M.
+  - Trained for 300k steps. Training to ZILOT's 1M was tried and gave 0/18 on the calibration tasks (300k: 1/18).
   - Values are learned with in-data TD targets, not ZILOT's policy targets, which collapsed on our data.
   - Decisions every 4 control steps.
   - The arm sampling std, if it is not ZILOT's 0.5. The test tasks were also seen in the first check
