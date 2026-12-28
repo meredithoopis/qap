@@ -79,6 +79,7 @@ IG_WORKERS=${IG_WORKERS:-$PROCS}             # ig_train data-loader workers (ACT
 XS_WORKERS=${XS_WORKERS:-2}                    # XSkill loader workers. Stage 1: a batch is ~14 GB in float32, use 6 with --mem=256G. Stage 2 is loader-bound at ~6 GB per worker: use 15
 XS_EPOCHS=${XS_EPOCHS:-10}                     # XSkill stage-2 epochs (IG default 10; one epoch = 23,746 batches)
 XS_STEPS=${XS_STEPS:-null}                     # stop XSkill / RHyME stage 2 at this step (LR schedule still spans XS_EPOCHS)
+ZILOT_ARM_STD=${ZILOT_ARM_STD:-0.5}            # iCEM sampling std of the arm joints (chosen on val with STAGE=zilot_check)
 SHADER=${SHADER:-default}                      # rt-fast needs OptiX
 FP_ENV=${FP_ENV:-foundationpose}               # conda env of FoundationPose
 FP_ROOT=${FP_ROOT:-$HOME/FoundationPose}       # FoundationPose checkout (weights/ inside)
@@ -236,14 +237,14 @@ case "$STAGE" in
   zilot_check) # why does ZILOT not move the objects? model and planner against the simulator
     need_gpu
     need "$R/zilot/model.pt"
-    python -m qap.week4.zilot_check --scenes "${ZILOT_SCENES:-2}" --procs "${ZILOT_PROCS:-8}" ;;
+    python -m qap.week4.zilot_check --scenes "${ZILOT_SCENES:-2}" --closed-scenes "${ZILOT_CLOSED:-6}" --procs "${ZILOT_PROCS:-8}" ;;
   zilot_eval)  # 4.12b: ZILOT planning in IG-Sub scenes (and, oracle only, on the official lists)
     need_gpu
     need "$R/zilot/model.pt"
     MAPPING=${MAPPING:-oracle}
-    python -m qap.week4.zilot rollout --mapping "$MAPPING" --mode igsub --procs "${ZILOT_PROCS:-8}" --device cuda
+    python -m qap.week4.zilot rollout --mapping "$MAPPING" --mode igsub --arm-std "${ZILOT_ARM_STD:-0.5}" --procs "${ZILOT_PROCS:-8}" --device cuda
     if [[ $MAPPING == oracle ]]; then
-      python -m qap.week4.zilot rollout --mapping oracle --mode official --procs "${ZILOT_PROCS:-8}" --device cuda
+      python -m qap.week4.zilot rollout --mapping oracle --mode official --arm-std "${ZILOT_ARM_STD:-0.5}" --procs "${ZILOT_PROCS:-8}" --device cuda
     fi ;;
   ig_train)   # 4.10a: IG ACT / DP / XSkill on the 45-task corpus (resumes after a kill)
     need_gpu

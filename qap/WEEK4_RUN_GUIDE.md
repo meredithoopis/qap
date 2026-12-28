@@ -678,18 +678,27 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
   first moves an object (about 0.25 in PlaceBookBookcase) already hold at the start. `obj_move` is the largest
   object motion in metres (runs after 2026-12-27). In the table the rows are "ZILOT (oracle goals)" and
   "ZILOT (naive goals)", used like the other realise-all baselines.
-- **Check** (`STAGE=zilot_check`, GPU): the first oracle results had 0 successes and the objects did not move.
-  The check runs two G0 scenes per val / test task and writes `runs/zilot/check.json`, never the results.
-  It prints three tables:
-  1. *Interface:* the motion planner's actions replayed `raw` and `encoded` as ZILOT sends them. `raw` failing
-     means the reset does not reproduce the scene. Only `encoded` failing means our action space is the problem.
-  2. *Planning:* predicted and reached OT cost of the expert's actions and of ZILOT's plan, next to standing
-     still. A plan predicted better than the expert but reached no better than standing still exploits model errors.
-  3. *Closed loop:* whole episodes with ZILOT's sampling and with smaller arm actions (`small`, std 0.2).
+- **Check** (`STAGE=zilot_check`, GPU, ~30 min): model and planner against the simulator. It writes
+  `runs/zilot/check.json`, never the results, and prints three tables:
+  1. *Interface:* the motion planner's actions replayed `raw`, `encoded` as ZILOT sends them (open loop), and with
+     `feedback` (each decision aims at the recorded target from where the arm is). Only a failing `feedback` means that
+     our action space cannot do the task.
+  2. *Planning:* predicted and reached OT cost of the expert's actions and of ZILOT's plans, next to standing still.
+  3. *Closed loop:* whole episodes on the calibration tasks with arm sampling std 0.5 (ZILOT), 0.2 and 0.1.
+- **What the first check found (2026-12-28):**
+  - A bug in our port: each decision ramped the joint targets from the lagging qpos, so the arm fell behind its actions.
+    They now start at the last commanded target. Training did not change, so `model.pt` stays valid. Results from
+    before the fix (no `protocol: 2`) move to `<mode>_old.json` at the next `zilot_eval`.
+  - Plans exploit the world model: predicted cost 1.9 decisions, reached 32.8, standing still 11.4 (from the reset).
+    The expert's actions reach 6.4, so the objective itself rewards progress. These numbers include the bug above.
+- **Sampling std:** choose it from the check on the calibration tasks only (most successes, then the lowest reached
+  cost), then pass `ZILOT_ARM_STD=<std>` to both `zilot_eval` jobs. State the choice in the paper.
 - **Table notes:**
   - Trained for 300k steps instead of 1M.
   - Values are learned with in-data TD targets, not ZILOT's policy targets, which collapsed on our data.
   - Decisions every 4 control steps.
+  - The arm sampling std, if it is not ZILOT's 0.5. The test tasks were also seen in the first check
+    (2 scenes each), but the std must not be chosen from them.
   - The oracle goals come from the planner, so an oracle row on a scene where the planner fails
     (for example G4) follows a failed trajectory.
   - Naive goals carry no event bits, so pouring-type steps cannot be specified by them.

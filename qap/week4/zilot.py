@@ -11,7 +11,8 @@ Here: our data, observation / goal spaces, actions and the two goal mappings.
   actions      one decision per K = 4 control steps (500-step budget = 125 decisions): joint-target
                change over the K steps relative to the current qpos, scaled per joint by the
                99.5th percentile of the data into [-1, 1], plus the gripper command mapped to
-               [-1, 1]; executed by moving the targets linearly over the K steps
+               [-1, 1]; executed by moving the targets linearly over the K steps, from the last
+               commanded target (not from the qpos: see decode_action)
   training     reward-free: planner + play + graded episodes (held-out scenes excluded, as for
                d_theta / AWR), hindsight goals: 60% future (geometric, gamma 0.985, in decisions),
                20% next state, 20% random state; value_scale = 125 decisions. TD targets use the
@@ -57,6 +58,7 @@ from qap.state.schema import EVENT_TYPES, FLAG_INDEX, OBJ_DIM, ROBOT_DIM
 K = 4                       # control steps per decision
 NSLOT = 16
 N_GOALS = 16
+PROTOCOL = 2                # 1 (until 2026-12-28): targets ramped from the qpos, so the arm fell behind its actions
 POS_TOL, OPEN_TOL = 0.05, 0.25
 OPEN = FLAG_INDEX["open_frac"]
 OBS_DIM = 2 * ROBOT_DIM + NSLOT * OBJ_DIM + NSLOT + len(EVENT_TYPES)
@@ -343,15 +345,26 @@ def encode_action(target: np.ndarray, q: np.ndarray, stats: Dict) -> np.ndarray:
     return a
 
 
-def decode_action(a: np.ndarray, q: np.ndarray, stats: Dict) -> np.ndarray:
-    """Normalised action [16] of one decision, seen from qpos q [2, 7] -> joint targets [K, 16]."""
+def arm_std(std: float) -> Dict:
+    """Planner options: iCEM's initial sampling std of the arm joints (ZILOT: 0.5); the grippers keep 0.5."""
+    return dict(init_std=[0.5 if i in GRIP else float(std) for i in range(ACT_DIM)])
+
+
+def decode_action(a: np.ndarray, q: np.ndarray, prev: Optional[np.ndarray], stats: Dict) -> np.ndarray:
+    """Normalised action [16] of one decision, seen from qpos q [2, 7] -> joint targets [K, 16].
+    The last target is q + the action, as in the training data. The ramp starts at the previous
+    commanded target prev [16] (None: at q, after a reset). The arm lags behind its target, so a ramp
+    from q would restart behind it at every decision and move the arm less than the same action did in
+    the data."""
     d = np.clip(a, -1, 1) * np.asarray(stats["scale"], np.float32)
     glo, ghi = np.asarray(stats["grip_lo"], np.float32), np.asarray(stats["grip_hi"], np.float32)
     g = glo + (np.clip(a[list(GRIP)], -1, 1) + 1) / 2 * (ghi - glo)
     tgt = np.empty((K, 16), np.float32)
     for j in range(1, K + 1):
         for arm in (0, 1):
-            tgt[j - 1, arm * 8: arm * 8 + 7] = q[arm] + j / K * d[arm * 8: arm * 8 + 7]
+            r = slice(arm * 8, arm * 8 + 7)
+            p = q[arm] if prev is None else prev[r]
+            tgt[j - 1, r] = p + j / K * (q[arm] + d[r] - p)
             tgt[j - 1, arm * 8 + 7] = g[arm]
     return tgt
 
@@ -404,11 +417,13 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
             sg = goal_vec(torch.from_numpy(o), torch.from_numpy(ev)).numpy()
             while gptr < len(goals) and reached(goals[gptr], sg, moving):
                 gptr += 1
+            prev = None                                    # last commanded target
             p0, obj_move = None, 0.0                       # largest object motion (m) after the first decision
             while t < budget and not ok:
                 ob = obs_vec(*(torch.as_tensor(x)[None] for x in (robot, o, m, ev)))[0].to(device)
                 a = planner.act(ob).cpu().numpy()
-                for tgt in decode_action(a, robot[:, :7], stats):
+                for tgt in decode_action(a, robot[:, :7], prev, stats):
+                    prev = tgt
                     rec.step({keys[0]: tgt[:8], keys[1]: tgt[8:]})
                     t += 1
                     if bool(rec.unwrapped.evaluate()["success"].reshape(-1)[0].item()):
@@ -435,7 +450,7 @@ def rollout_scene(model, stats, make, task: str, grade: str, seeds: List[int], m
 
 
 def _job(job):
-    mapping, mode, task, where, seeds, clips, budget, device = job
+    mapping, mode, task, where, seeds, clips, budget, device, std = job
     from qap.common.envs import make_env, mp_solution
     from qap.scenes.graded import make_graded_env
     from qap.week4.zilot_model import load_model
@@ -449,7 +464,10 @@ def _job(job):
         def make():
             return make_env(task, where), where, mp_solution(task, where)
     try:
-        r = rollout_scene(model, ck["stats"], make, task, where, seeds, mapping, clips, budget, device)
+        r = rollout_scene(model, ck["stats"], make, task, where, seeds, mapping, clips, budget, device,
+                          planner_kw=arm_std(std))
+        for v in r.values():
+            v.update(protocol=PROTOCOL, arm_std=std)
     except Exception as e:
         r = {s: dict(error=f"{type(e).__name__}: {e}") for s in seeds}
     return mode, task, where, r
@@ -470,13 +488,30 @@ def igsub_scene_clips(splits) -> Dict[str, Dict[int, str]]:
     return dict(out)
 
 
+def set_aside(done: Dict, args, out_p: Path) -> Dict:
+    """Results of another protocol or sampling std go to <mode>_old.json; returns the ones to keep."""
+    def same(v) -> bool:
+        return all(e.get("protocol") == PROTOCOL and e.get("arm_std") == args.arm_std
+                   for e in v.get("episodes", [v]) if "error" not in e)
+
+    old = {k: v for k, v in done.items() if not same(v)}
+    if old:
+        old_p = out_p.with_name(f"{out_p.stem}_old.json")
+        prev = load_json(old_p) if old_p.exists() else []
+        save_json([*prev, old], old_p)
+        done = {k: v for k, v in done.items() if k not in old}
+        save_json(done, out_p)
+        print(f"{len(old)} earlier results (other protocol / arm std) moved to {old_p}", flush=True)
+    return done
+
+
 def rollout(args) -> None:
     from qap.week4.state_bc import official_envs
 
     if args.mapping == "naive" and args.mode == "official":
         raise SystemExit("naive goals need perceived tokens of the human clip: IG-Sub only")
     out_p = out_dir(args.mapping) / f"{args.mode}.json"
-    done = load_json(out_p) if out_p.exists() else {}
+    done = set_aside(load_json(out_p) if out_p.exists() else {}, args, out_p)
     jobs = []
     if args.mode == "igsub":
         for tg, sc in sorted(igsub_scene_clips(tuple(args.splits)).items()):
@@ -484,15 +519,16 @@ def rollout(args) -> None:
             todo = [s for s in sorted(sc) if "success" not in done.get(f"{tg}/s{s}", {})]
             for i in range(0, len(todo), args.chunk):
                 part = todo[i:i + args.chunk]
-                jobs.append((args.mapping, "igsub", task, grade, part, {s: sc[s] for s in part}, args.budget, args.device))
+                jobs.append((args.mapping, "igsub", task, grade, part, {s: sc[s] for s in part}, args.budget, args.device,
+                             args.arm_std))
     else:
         for split, level, task, env_id in official_envs(args.lists):
             if env_id in done and not any("error" in e for e in done[env_id]["episodes"]):
                 continue
             jobs.append((args.mapping, "official", task, level,
                          list(range(args.official_seed0, args.official_seed0 + args.episodes)), {}, args.budget,
-                         args.device))
-    print(f"zilot-{args.mapping} {args.mode}: {len(jobs)} jobs", flush=True)
+                         args.device, args.arm_std))
+    print(f"zilot-{args.mapping} {args.mode}: {len(jobs)} jobs, arm std {args.arm_std}", flush=True)
     ctx = mp.get_context("spawn")
     t0 = time.time()
     with ctx.Pool(args.procs, maxtasksperchild=1) as pool:
@@ -534,6 +570,8 @@ def main() -> None:
     ap.add_argument("--episodes", type=int, default=10)
     ap.add_argument("--official-seed0", type=int, default=20000)
     ap.add_argument("--budget", type=int, default=500, help="control steps (value_scale = budget / K decisions)")
+    ap.add_argument("--arm-std", type=float, default=0.5,
+                    help="iCEM's initial sampling std of the arm joints (ZILOT: 0.5); choose it with zilot_check on val")
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--device", default="cuda")

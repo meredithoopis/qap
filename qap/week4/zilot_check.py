@@ -6,21 +6,26 @@ scenes, one link at a time, with the code the evaluation uses (qap/week4/zilot.p
 1. interface: the IG motion planner solves the scene; its joint targets are replayed after the same reset
      raw       as recorded, every control step          fails -> the reset does not reproduce the scene, so the
                                                         oracle goals belong to another scene
-     encoded   as ZILOT must send them: one decision per 4 control steps, scaled, clipped to [-1, 1]
+     encoded   as ZILOT sends them: one decision per 4 control steps, scaled, clipped to [-1, 1]; open loop, so
+               small errors add up
+     feedback  the same, but every decision aims at the recorded target from where the arm really is
                                                         fails (raw works) -> our action space cannot do the task
 2. planning: from two states of that solution (the reset, and 8 decisions before the first object moves), the
    OT cost over the next 16 decisions, in decisions (cost x value_scale, lower is better)
      still       the state does not change              (reference)
      expert      the motion planner's own actions       predicted by the model / reached in the simulator
      zilot       iCEM's plan, ZILOT's sampling          predicted / reached
-     small       iCEM's plan, arm sampling std 0.2 (the size of our data's actions) instead of 0.5
+     std0.2      iCEM's plan, arm sampling std 0.2 (the size of our data's actions) instead of 0.5
+     std0.1      the same with 0.1
    expert reached >= still                              -> the objective does not reward progress (values)
    expert predicted far from expert reached             -> the model is wrong even on expert actions
    zilot predicted < expert, but reached near still     -> the plan exploits errors of the model
    zilot predicted > expert                             -> the search does not find good plans
-3. closed loop: whole episodes with both samplings: success, goal fraction, largest object motion
+3. closed loop: whole episodes with every sampling: success, goal fraction, largest object motion.
+   Calibration tasks (val split) only, because the sampling std is chosen here: most successes, then the
+   lowest cost reached in part 2 on the same tasks
 
-    python -m qap.week4.zilot_check [--scenes 2] [--procs 8]        # GPU
+    python -m qap.week4.zilot_check [--scenes 2] [--closed-scenes 6] [--procs 8]        # GPU
 Output: runs/zilot/check.json (written after every job) and the tables printed at the end. Scenes: the first
 ones of IG-Sub G0 per val / test task. Nothing here writes to the evaluation results.
 """
@@ -38,20 +43,17 @@ from typing import Dict, List
 import numpy as np
 import torch
 
+from qap.collect.heldout import heldout_tasks
 from qap.common.io import save_json
 from qap.common.paths import runs_dir
-from qap.week4.zilot import (ACT_DIM, GRIP, K, decode_action, encode_action, goal_vec, igsub_scene_clips, moving_slots,
+from qap.week4.zilot import (K, arm_std, decode_action, encode_action, goal_vec, igsub_scene_clips, moving_slots,
                              obs_vec, pad_obj, reached, rollout_scene, subsample)
 
-ARM_STD = 0.2                # "small": our data's mean absolute action is about 0.21
 KEYS = [f"panda_wristcam-{i}" for i in (0, 1)]
 
 
-def small_std() -> List[float]:
-    return [0.5 if i in GRIP else ARM_STD for i in range(ACT_DIM)]
-
-
-VARIANTS = {"zilot": {}, "small": dict(init_std=small_std())}
+# our data's mean absolute action is about 0.21
+VARIANTS = {"zilot": arm_std(0.5), "std0.2": arm_std(0.2), "std0.1": arm_std(0.1)}
 
 
 # --------------------------------------------------------------------------- simulator helpers
@@ -60,10 +62,11 @@ class Sim:
     """The evaluation's view of one scene (StateRecorder states, decisions of K control steps)."""
 
     def __init__(self, rec, stats):
-        self.rec, self.stats = rec, stats
+        self.rec, self.stats, self.prev = rec, stats, None
 
     def reset(self, seed: int):
         self.rec.reset(seed=seed)
+        self.prev = None
         return self.state()
 
     def state(self):
@@ -72,12 +75,13 @@ class Sim:
         return s["robot"].astype(np.float32), o, m, s["events"].astype(np.float32)
 
     def step(self, target: np.ndarray) -> bool:
+        self.prev = np.asarray(target, np.float32)
         self.rec.step({KEYS[0]: target[:8], KEYS[1]: target[8:]})
         return bool(self.rec.unwrapped.evaluate()["success"].reshape(-1)[0].item())
 
     def decide(self, a: np.ndarray, robot: np.ndarray) -> bool:
         ok = False
-        for tgt in decode_action(a, robot[:, :7], self.stats):
+        for tgt in decode_action(a, robot[:, :7], self.prev, self.stats):
             ok = self.step(tgt) or ok
         return ok
 
@@ -148,14 +152,17 @@ def probe(model, sim: Sim, solve, seed: int, device) -> Dict:
             states.append(sim.state())
     sim.close()
     out["raw"] = dict(success=done, goal_frac=fraction(states, goals, moving))
-    s = sim.reset(seed)
-    states, done = [s], False
-    for a in enc:
-        done = sim.decide(a, s[0]) or done
-        s = sim.state()
-        states.append(s)
-    sim.close()
-    out["encoded"] = dict(success=done, goal_frac=fraction(states, goals, moving))
+    for name in ("encoded", "feedback"):
+        s = sim.reset(seed)
+        states, done = [s], False
+        for i, a in enumerate(enc):
+            if name == "feedback":
+                a = encode_action(act[min(i * K + K - 1, T - 1)], s[0][:, :7], sim.stats)
+            done = sim.decide(a, s[0]) or done
+            s = sim.state()
+            states.append(s)
+        sim.close()
+        out[name] = dict(success=done, goal_frac=fraction(states, goals, moving))
 
     # 2. planning. Object motion is counted from decision 1 on: objects may settle right after the reset
     p = obj[K:, moving, :3]
@@ -245,28 +252,28 @@ def report(res: Dict) -> None:
     yes = lambda b: "yes" if b else "no"                                     # noqa: E731
     P = [(k.split("/", 1)[1] + f"/s{s}", v) for k, r in sorted(good.items()) if k.startswith("probe/") for s, v in r.items()]
     print("\n1. INTERFACE (the motion planner's own actions, replayed)")
-    print(f"{'scene':32s}{'planner':>8s}{'steps':>7s}{'raw':>6s}{'encoded':>9s}{'goal_frac raw/enc':>19s}{'clipped':>9s}"
+    print(f"{'scene':32s}{'planner':>8s}{'steps':>7s}{'raw':>6s}{'encoded':>9s}{'feedback':>10s}{'goal_frac r/e/f':>21s}{'clipped':>9s}"
           f"{'reset gap (m)':>15s}")
     for n, v in P:
-        gf = f"{v['raw']['goal_frac']:.2f} / {v['encoded']['goal_frac']:.2f}"
+        gf = " / ".join(f"{v[x]['goal_frac']:.2f}" for x in ("raw", "encoded", "feedback"))
         print(f"{n:32s}{yes(v['planner_success']):>8s}{v['steps']:7d}{yes(v['raw']['success']):>6s}"
-              f"{yes(v['encoded']['success']):>9s}{gf:>19s}{v['clipped']:9.2f}{v['reset_gap']:15.3f}")
+              f"{yes(v['encoded']['success']):>9s}{yes(v['feedback']['success']):>10s}{gf:>21s}{v['clipped']:9.2f}{v['reset_gap']:15.3f}")
     print("\n2. PLANNING (OT cost over 16 decisions, in decisions, lower is better; p = predicted, r = reached;"
           "\n   cm = largest object motion in the simulator)")
-    print(f"{'scene':32s}{'start':>15s}{'still':>7s}" + "".join(f"{x:>21s}" for x in
-                                                              ("expert p/r (cm)", "zilot p/r (cm)", "small p/r (cm)")))
+    cols = ("expert", *VARIANTS)
+    print(f"{'scene':32s}{'start':>15s}{'still':>7s}" + "".join(f"{x + ' p/r (cm)':>21s}" for x in cols))
     rows = [(n, r) for n, v in P for r in v["starts"]]
     cell = lambda c: f"{c['predicted']:.1f}/{c['reached']:.1f} ({100 * c['motion']:.0f})"                   # noqa: E731
     for n, r in rows:
-        print(f"{n:32s}{r['start']:>15s}{r['still']:7.1f}" + "".join(f"{cell(r[x]):>21s}" for x in ("expert", "zilot", "small")))
+        print(f"{n:32s}{r['start']:>15s}{r['still']:7.1f}" + "".join(f"{cell(r[x]):>21s}" for x in cols))
     for start in ("reset", "before contact"):
         rs = [r for _, r in rows if r["start"] == start]
         if rs:
             m = {x: {q: float(np.mean([r[x][q] for r in rs])) for q in ("predicted", "reached", "motion")}
-                 for x in ("expert", "zilot", "small")}
+                 for x in cols}
             print(f"{'MEAN':32s}{start:>15s}{np.mean([r['still'] for r in rs]):7.1f}"
-                  + "".join(f"{cell(m[x]):>21s}" for x in ("expert", "zilot", "small")))
-    print("\n3. CLOSED LOOP (whole episodes)")
+                  + "".join(f"{cell(m[x]):>21s}" for x in cols))
+    print("\n3. CLOSED LOOP (whole episodes, calibration tasks)")
     print(f"{'task':32s}" + "".join(f"{v + ': success, goal_frac, cm':>34s}" for v in VARIANTS))
     for t in sorted({k.split("/", 1)[1] for k in res if not k.startswith("probe/")}):
         line = f"{t:32s}"
@@ -284,27 +291,33 @@ def report(res: Dict) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scenes", type=int, default=2, help="scenes per task")
+    ap.add_argument("--scenes", type=int, default=2, help="scenes per task in parts 1 and 2")
+    ap.add_argument("--closed-scenes", type=int, default=6, help="scenes per calibration task in part 3")
     ap.add_argument("--tasks", nargs="+", default=None, help="default: every val / test task with G0 scenes")
     ap.add_argument("--budget", type=int, default=500)
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
-    seeds = {}
+    calib = set(heldout_tasks(("calibration",)))
+    seeds, closed = {}, {}
     for tg, sc in sorted(igsub_scene_clips(("val", "test")).items()):
         task, grade = tg.split("/")
         if grade == "G0" and (args.tasks is None or task in args.tasks):
             seeds[task] = sorted(sc)[:args.scenes]
+            if task in calib:
+                closed[task] = sorted(sc)[:args.closed_scenes]
     if not seeds:
         raise SystemExit("no G0 scenes found in week3/instances_{val,test}.json")
-    jobs = [(kind, t, "G0", s, args.budget, args.device) for kind in ("probe", *VARIANTS) for t, s in seeds.items()]
-    print(f"zilot check: {len(seeds)} tasks, {len(jobs)} jobs", flush=True)
+    jobs = [("probe", t, "G0", s, args.budget, args.device) for t, s in seeds.items()]
+    jobs += [(v, t, "G0", s[i:i + 3], args.budget, args.device) for v in VARIANTS for t, s in closed.items()
+             for i in range(0, len(s), 3)]
+    print(f"zilot check: {len(seeds)} tasks ({len(closed)} in closed loop), {len(jobs)} jobs", flush=True)
     res: Dict[str, Dict] = {}
     p = runs_dir("zilot") / "check.json"
     t0 = time.time()
     with mp.get_context("spawn").Pool(args.procs, maxtasksperchild=1) as pool:
         for kind, task, grade, r in pool.imap_unordered(_job, jobs):
-            res[f"{kind}/{task}/{grade}"] = {str(s): v for s, v in r.items()}
+            res.setdefault(f"{kind}/{task}/{grade}", {}).update({str(s): v for s, v in r.items()})
             save_json(res, p)
             bad = [v["error"] for v in r.values() if "error" in v]
             print(f"  {kind} {task}: done{', error: ' + json.dumps(bad[0]) if bad else ''}, "
