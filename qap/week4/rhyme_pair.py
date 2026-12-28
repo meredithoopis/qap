@@ -22,12 +22,19 @@ Frames are embedded the way IG's stage 2 embeds a human clip: 30 frames spread e
 clip (one robot chunk), resized to the stage-2 image size, IG's centre-crop + normalise pipeline,
 sliding windows of slide+1 frames, last window repeated.
 
+Frame size: IG trains the encoder (stage 1) on frames resized to 144 x 144 and cropped to 112, but stage 2
+and the evaluator resize to 224 x 224 before the same 112 crop, so the encoder sees the central half of the
+image, enlarged. With --retrieval-size 144 the retrieval alone uses embeddings at the encoder's own size;
+the conditioning that is written stays at the stage-2 size, as the policy sees it at test time.
+--probe compares both sizes on 4 episodes of every L0 repo (minutes) and writes no pairs.
+
 Usage (from the repository root, XSkill on PYTHONPATH, after XSkill stage 1):
 
-    python -m qap.week4.rhyme_pair [--procs 15] -- <stage-2 hydra overrides>
+    python -m qap.week4.rhyme_pair [--procs 15] [--retrieval-size 144] [--probe] -- <stage-2 hydra overrides>
 
 Output (`--out`, default week4/baselines/ig_rhyme/pairs/):
     library.pt          human clip embeddings (N, 30, 256) float16 + their task / episode
+    library_r<size>.pth the same at --retrieval-size (not .pt: stage 2 reads every other *.pt here as pairs)
     <repo>.pt           {"repo::episode": {"imagined": (120, 256), "own": (120, 256)} float16}
     <repo>.json         retrieval diagnostics of that repo
     summary.json        totals, same-task retrieval rate overall and per sim task
@@ -39,8 +46,9 @@ import argparse
 import random
 import re
 import time
+from collections import Counter
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -93,11 +101,11 @@ class _HumanClips(torch.utils.data.Dataset):
 
 
 class _EpisodeChunks(torch.utils.data.Dataset):
-    """Frames of one sim episode: n_chunks equal chunks, n_frames spread evenly over each."""
+    """Frames of one sim episode: n_chunks equal chunks, n_frames spread evenly over each; one tensor per size."""
 
-    def __init__(self, ds, episodes, cam_key: str, size, n_chunks: int, n_frames: int):
+    def __init__(self, ds, episodes, cam_key: str, sizes, n_chunks: int, n_frames: int):
         self.ds, self.episodes, self.key = ds, episodes, cam_key
-        self.size, self.c, self.f = tuple(size), n_chunks, n_frames
+        self.sizes, self.c, self.f = [tuple(s) for s in sizes], n_chunks, n_frames
 
     def __len__(self):
         return len(self.episodes)
@@ -108,16 +116,17 @@ class _EpisodeChunks(torch.utils.data.Dataset):
         rows = np.concatenate([np.linspace(b[j], max(b[j], b[j + 1] - 1), self.f).round().astype(int)
                                for j in range(self.c)])
         import cv2
-        frames = []
+        frames = [[] for _ in self.sizes]
         for r in rows:   # as LeRobotSimDataset prepares skill frames without augmentation
             t = torch.as_tensor(self.ds[int(r)][self.key])
             if t.dim() == 4:
                 t = t[0]
             img = (t.permute(1, 2, 0).numpy() * 255).astype(np.uint8)          # CHW [0,1] -> HWC uint8
-            img = cv2.resize(img, (self.size[1], self.size[0]), interpolation=cv2.INTER_LINEAR)
-            frames.append(torch.from_numpy(img).permute(2, 0, 1).float() / 255.0)
-        x = torch.stack(frames)
-        return ep, x.reshape(self.c, self.f, *x.shape[1:])
+            for k, (h, w) in enumerate(self.sizes):
+                im = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
+                frames[k].append(torch.from_numpy(im).permute(2, 0, 1).float() / 255.0)
+        xs = [torch.stack(f) for f in frames]
+        return ep, [x.reshape(self.c, self.f, *x.shape[1:]) for x in xs]
 
 
 def _episodes(ds) -> List[tuple]:
@@ -127,6 +136,55 @@ def _episodes(ds) -> List[tuple]:
     return [(int(col[s]), int(s), int(e)) for s, e in zip(starts, ends)]
 
 
+def retrieval_test(name: str, q, qt: List[str], lib, lt: List[str], eps: float, iters: int,
+                   qid: Optional[list] = None, lid: Optional[list] = None) -> None:
+    """Share of queries whose nearest clip has the query's task (clips with the query's own id are skipped)."""
+    pick = []
+    for i in range(0, len(q), 16):
+        d = ot_distances(q[i:i + 16], lib, eps, iters)
+        if qid is not None:
+            for r in range(len(d)):
+                d[r, [j for j, x in enumerate(lid) if x == qid[i + r]]] = float("inf")
+        pick += d.argmin(1).tolist()
+    n = Counter(lt)
+    same = np.mean([lt[p] == t for p, t in zip(pick, qt)])
+    chance = np.mean([n[t] / len(lt) for t in qt])
+    print(f"  {name:34s} same task {same:.3f} (chance {chance:.3f}), {len(set(pick))} different clips picked, "
+          f"top clip {Counter(pick).most_common(1)[0][1] / len(pick):.2f}", flush=True)
+
+
+def probe(paired, libs: List[Dict], sizes, embed, args, cam_key: str, snap: int) -> None:
+    """Retrieval at every size on a few episodes: is the encoder, the domain gap or the frame size to blame?"""
+    robot = [[] for _ in sizes]
+    task, ep_id = [], []
+    for ds in paired.sim_dataset.lerobot_dataset.datasets:
+        if not str(ds.repo_id).split("/")[-1].startswith("L0_"):
+            continue
+        dl = torch.utils.data.DataLoader(_EpisodeChunks(ds, _episodes(ds)[:4], cam_key, sizes, args.chunks, snap),
+                                         batch_size=None, shuffle=False, num_workers=min(4, args.procs))
+        for ep, xs in dl:
+            for k, x in enumerate(xs):
+                robot[k].append(embed(x))
+            task += [paired.task_mapper.get_human_task_from_sim(ds.repo_id)] * args.chunks
+            ep_id += [f"{ds.repo_id}::{int(ep)}"] * args.chunks
+    if not task:
+        raise SystemExit("no L0 repo in the sim training data")
+    for k, size in enumerate(sizes):
+        L, R = libs[k], torch.cat(robot[k]).float()
+        H = L["emb"].to(R.device).float()
+        s = torch.randperm(len(H), generator=torch.Generator().manual_seed(0))[:360].tolist()
+        kw = dict(eps=args.eps, iters=args.iters)
+        print(f"\nframes {size[0]} x {size[1]}, cropped to 112 ({len(R)} robot chunks, {len(H)} human clips)", flush=True)
+        retrieval_test("human -> other human clips", H[s], [L["task"][i] for i in s], H, L["task"], qid=s,
+                       lid=list(range(len(H))), **kw)
+        retrieval_test("robot -> other robot episodes", R, task, R, task, qid=ep_id, lid=ep_id, **kw)
+        retrieval_test("robot -> human (as RHyME)", R, task, H, L["task"], **kw)
+        retrieval_test("robot -> human, domain means removed", R - R.mean((0, 1)), task, H - H.mean((0, 1)), L["task"], **kw)
+        h, r = (F.normalize(x.mean(1), dim=-1) for x in (H, R))
+        print(f"  mean cosine: human-human {(h @ h.T).mean():.3f}, robot-robot {(r @ r.T).mean():.3f}, "
+              f"robot-human {(r @ h.T).mean():.3f}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=None, help="output dir (default week4/baselines/ig_rhyme/pairs)")
@@ -134,6 +192,8 @@ def main() -> None:
     ap.add_argument("--chunks", type=int, default=4, help="RHyME NUM_CHOPS")
     ap.add_argument("--eps", type=float, default=0.05)
     ap.add_argument("--iters", type=int, default=3)
+    ap.add_argument("--retrieval-size", type=int, default=None, help="frame size for the retrieval (default: stage 2's)")
+    ap.add_argument("--probe", action="store_true", help="compare retrieval at both sizes, write no pairs")
     ap.add_argument("overrides", nargs="*", help="stage-2 hydra overrides (after --)")
     args = ap.parse_args()
 
@@ -145,7 +205,10 @@ def main() -> None:
     with initialize_config_dir(config_dir=str(REPO_ROOT / "examples/baselines/xskill/config"),
                                version_base=None):
         cfg = compose(config_name="stage2_skill_transfer", overrides=list(args.overrides))
-    out = Path(args.out) if args.out else sub("week4", "baselines", "ig_rhyme", "pairs")
+        rsize = args.retrieval_size
+        cfg_r = compose(config_name="stage2_skill_transfer", overrides=[*args.overrides, f"image_size=[{rsize},{rsize}]"]) \
+            if rsize else None
+    out = Path(args.out) if args.out else sub("week4", "baselines", "ig_rhyme", "pairs" + (f"_r{rsize}" if rsize else ""))
     out.mkdir(parents=True, exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     snap = int(cfg.get("snap_frames", 10))
@@ -161,12 +224,11 @@ def main() -> None:
             return _extract_traj_representation(model, x.to(dev), pipe)
 
     # 1. human library: every training clip of every mapped human task
-    lib_p = out / "library.pt"
-    if lib_p.exists():
-        L = torch.load(str(lib_p))
-        print(f"library: {len(L['task'])} clips (cached)", flush=True)
-    else:
-        hd = paired.human_dataset
+    def library(lib_p: Path, hd) -> Dict:
+        if lib_p.exists():
+            L = torch.load(str(lib_p))
+            print(f"library: {len(L['task'])} clips (cached)", flush=True)
+            return L
         items = [(t, ep) for t in sorted(hd.task_to_repos) for ep in range(int(hd.task_to_repos[t][0]["num_episodes"]))]
         print(f"library: embedding {len(items)} human clips of {len(hd.task_to_repos)} tasks", flush=True)
         emb = [None] * len(items)
@@ -178,7 +240,20 @@ def main() -> None:
                 print(f"  {k + 1}/{len(items)} clips, {(time.time() - t0) / 60:.0f} min", flush=True)
         L = {"emb": torch.stack(emb), "task": [t for t, _ in items], "episode": [e for _, e in items]}
         torch.save(L, str(lib_p))
-    lib = L["emb"].to(dev)
+        return L
+
+    sizes = [tuple(cfg.image_size)]
+    L = library(out / "library.pt", paired.human_dataset)
+    lib = lib_r = L["emb"].to(dev)
+    libs = [L]
+    if rsize:
+        sizes.append((rsize, rsize))
+        libs.append(library(out / f"library_r{rsize}.pth", build_paired_dataset(cfg_r)[0].human_dataset))
+        assert libs[1]["task"] == L["task"] and libs[1]["episode"] == L["episode"]
+        lib_r = libs[1]["emb"].to(dev)
+    if args.probe:
+        probe(paired, libs, sizes, embed, args, f"observation.images.{list(cfg.cameras)[0]}", snap)
+        return
     lib_task = np.array(L["task"])
 
     # 2-4. per sim repo: embed the episode chunks, retrieve, stitch
@@ -193,13 +268,13 @@ def main() -> None:
         own_task = mapper.get_human_task_from_sim(repo)
         eps_ = _episodes(ds)
         dl = torch.utils.data.DataLoader(
-            _EpisodeChunks(ds, eps_, cam_key, cfg.image_size, args.chunks, snap),
+            _EpisodeChunks(ds, eps_, cam_key, sizes, args.chunks, snap),
             batch_size=None, shuffle=False, num_workers=args.procs)
         table: Dict[str, Dict[str, torch.Tensor]] = {}
         hits = n = 0
-        for ep, x in dl:
-            e = embed(x)                                   # (chunks, snap, D)
-            jt = ot_distances(e, lib, args.eps, args.iters).argmin(dim=1)
+        for ep, xs in dl:
+            e = embed(xs[0])                               # (chunks, snap, D)
+            jt = ot_distances(embed(xs[1]) if rsize else e, lib_r, args.eps, args.iters).argmin(dim=1)
             j = jt.cpu().numpy()
             table[f"{repo}::{int(ep)}"] = {"imagined": lib[jt].reshape(-1, lib.shape[-1]).half().cpu(),
                                            "own": e.reshape(-1, e.shape[-1]).half().cpu()}
@@ -220,7 +295,8 @@ def main() -> None:
             "same_task_rate": tot_h / tot_n if tot_n else None,
             "chance_rate": float(np.mean([np.mean(lib_task == r["human_task"]) for r in per])) if per else None,
             "per_repo": {r["repo"]: r["same_task_retrievals"] / r["chunks"] for r in per if r["chunks"]},
-            "chunks_per_episode": args.chunks, "frames_per_chunk": snap, "sinkhorn": [args.eps, args.iters]}
+            "chunks_per_episode": args.chunks, "frames_per_chunk": snap, "retrieval_size": sizes[-1][0],
+            "sinkhorn": [args.eps, args.iters]}
     save_json(summ, out / "summary.json")
     print(f"rhyme_pair: {summ['episodes']} episodes in {summ['repos']} repos, library {summ['library_clips']} "
           f"clips; same-task retrieval {summ['same_task_rate']:.3f} (chance {summ['chance_rate']:.3f}); "

@@ -153,7 +153,8 @@ ig_eval_args() {   # $1 = human config, $2 = sim config
 }
 XS=$W4/baselines/ig_xskill/train        # XSkill hydra base_dev_dir
 RH=$W4/baselines/ig_rhyme/train         # RHyME stage-2 base_dev_dir (its encoder is XSkill's stage 1)
-RHP=$W4/baselines/ig_rhyme/pairs        # RHyME retrieval / imagined demonstrations (qap.week4.rhyme_pair)
+RHYME_RSIZE=${RHYME_RSIZE:-}            # frame size of RHyME's retrieval: empty = stage 2's 224, 144 = the encoder's own
+RHP=$W4/baselines/ig_rhyme/pairs${RHYME_RSIZE:+_r$RHYME_RSIZE}   # RHyME retrieval / imagined demonstrations (qap.week4.rhyme_pair)
 RHYME_PCT=${RHYME_PCT:-0.5}             # RHyME paired_percent: share of episodes on imagined demos
 xs2_data=("pretrain_path=$XS/xskill/experiment/pretrain"   # XSkill / RHyME stage-2 data and encoder
   "human_root=$QAP_HUMAN_ROOT" "sim_root=$SIM_ROOT" "robot_root=$ROBOT_ROOT"
@@ -294,7 +295,7 @@ case "$STAGE" in
         if [[ -f "$RHP/summary.json" ]]; then
           echo "RHyME pairs exist: $RHP/summary.json"
         else
-          python -m qap.week4.rhyme_pair --out "$RHP" --procs "$XS_WORKERS" -- "${xs2_data[@]}"
+          python -m qap.week4.rhyme_pair --out "$RHP" ${RHYME_RSIZE:+--retrieval-size $RHYME_RSIZE} --procs "$XS_WORKERS" -- "${xs2_data[@]}"
         fi
         mkdir -p "$RH"
         last="$RH/xskill/experiment/transfer/last.pt"; res=()
@@ -304,6 +305,16 @@ case "$STAGE" in
           "rhyme_pairs=$RHP" "rhyme_paired_percent=$RHYME_PCT" "${xs2_data[@]}" ;;
       *) echo "METHOD must be act, dp, xskill or rhyme"; exit 1 ;;
     esac ;;
+  rhyme_probe) # does RHyME's retrieval find the right task? stage 2's frame size against the encoder's (minutes)
+    need_gpu
+    xskill_env
+    RHYME_RSIZE=${RHYME_RSIZE:-144}
+    mkdir -p "$W4/baselines/ig_rhyme/pairs_r$RHYME_RSIZE"
+    if [[ -f "$W4/baselines/ig_rhyme/pairs/library.pt" ]]; then      # the stage-2-size library is the same
+      cp -n "$W4/baselines/ig_rhyme/pairs/library.pt" "$W4/baselines/ig_rhyme/pairs_r$RHYME_RSIZE/" || true
+    fi
+    python -m qap.week4.rhyme_pair --probe --retrieval-size "$RHYME_RSIZE" --procs "${XS_WORKERS:-2}" \
+      --out "$W4/baselines/ig_rhyme/pairs_r$RHYME_RSIZE" -- "${xs2_data[@]}" ;;
   ig_igsub)   # 4.10b: IG checkpoint in every IG-Sub scene of the val / test instances
     need_gpu
     need_ckpt

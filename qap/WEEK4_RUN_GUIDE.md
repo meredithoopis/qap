@@ -608,6 +608,12 @@ task-labelled pairs. It needs XSkill's stage-1 encoder, so run it after step 13 
   - It writes `pairs/summary.json`, whose `same_task_rate` (with `chance_rate` beside it) is
     the share of chunks that retrieved a clip of the episode's own task. This is a diagnostic only.
   - It is resumable per repo. Once `summary.json` exists, the pairing step is skipped.
+- **Retrieval check** (`STAGE=rhyme_probe`, GPU, minutes): the first pairing (2026-12-28) found the right task for only
+  2.8% of the chunks (chance 2.1%). One suspect is IG's released code: the encoder is trained on frames resized to 144
+  and cropped to 112, but stage 2 and the evaluator resize to 224 before the same crop, so it sees the central half,
+  enlarged. The probe compares both sizes and also tests human-to-human and robot-to-robot retrieval. If 144 is clearly
+  better, `RHYME_RSIZE=144` retrieves at that size (pairs in `pairs_r144/`); the conditioning stays at stage 2's size.
+  The current `ig_rhyme/train/` must be moved away first, or stage 2 would resume the old run.
 - **Stage 2:** IG's XSkill stage 2 with `rhyme_pairs=<pairs dir>` and
   `rhyme_paired_percent=$RHYME_PCT` (default 0.5).
   - That share of episodes is conditioned on its imagined demonstration and the rest on its own
