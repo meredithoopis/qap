@@ -28,9 +28,11 @@ Output: week4/baselines/ig_<method>/igsub.json   {"task/grade/sSEED": {success, 
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import importlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -55,6 +57,13 @@ MODULES = {
 #   2: IG's level-prefixed ids (before: gym ids, so L0/L2 scenes used the L3 statistics and L3 scenes
 #      failed), arms unswapped in L2 scenes
 PROTOCOL = 2
+SCENE_TIMEOUT = int(os.environ.get("IG_SCENE_TIMEOUT", 900))   # seconds per episode (XSkill needs ~100)
+
+
+def watchdog(seconds: int) -> None:
+    """(Re)start the freeze timer: when it runs out, print every thread's stack and exit with code 1.
+    It runs in a C thread, so it also fires when a simulator or driver call never returns."""
+    faulthandler.dump_traceback_later(seconds, exit=True)
 
 
 def out_path(method: str) -> Path:
@@ -105,6 +114,7 @@ def child(args, passthrough: List[str]) -> None:
     from qap.scenes.graded import install_asset_remap, resolve_hide
     from qap.scenes.graded_specs import grade_spec
 
+    watchdog(2 * SCENE_TIMEOUT)                     # loading the model and the data
     task, grade = args.group.split("/")
     seeds = [int(s) for s in args.seeds.split(",")]
     spec = grade_spec(task, grade)
@@ -142,6 +152,7 @@ def child(args, passthrough: List[str]) -> None:
     def evaluate_single_env(*a, **kw):
         seed = queue.popleft()
         cur["seed"] = seed
+        watchdog(SCENE_TIMEOUT)
         t0 = time.time()
         try:
             r = orig_single(*a, **kw)
@@ -169,6 +180,7 @@ def child(args, passthrough: List[str]) -> None:
         "--eval-config", f"igsub_{task}_{grade}.txt", "--num-episodes", "1", "--num-envs", "1",
         "--output-dir", str(raw)]
     mod.main()
+    faulthandler.cancel_dump_traceback_later()
 
 
 def official(args, passthrough: List[str]) -> None:
@@ -186,9 +198,17 @@ def official(args, passthrough: List[str]) -> None:
             kw["video_dir"] = None
         return orig(*a, **kw)
 
+    orig_single = mod.evaluate_single_env
+
+    def evaluate_single_env(*a, **kw):               # one env id = --num-episodes (10) episodes
+        watchdog(10 * SCENE_TIMEOUT)
+        return orig_single(*a, **kw)
+
     mod.make_eval_envs_with_level = make_eval_envs_with_level
+    mod.evaluate_single_env = evaluate_single_env
     sys.argv = [str(MODULES[args.method])] + passthrough
     mod.main()
+    faulthandler.cancel_dump_traceback_later()
 
 
 def set_aside_old(res_p: Path) -> None:
@@ -216,14 +236,26 @@ def parent(args, passthrough: List[str]) -> None:
             groups[tg] = todo
     n = sum(len(v) for v in groups.values())
     print(f"ig_{args.method}: {len(groups)} (task, grade) groups, {n} scenes to run", flush=True)
+    skipped = 0                                      # groups in a row that finished no scene
     for i, (tg, seeds) in enumerate(groups.items()):
-        cmd = [sys.executable, "-m", "qap.week4.ig_graded", "--method", args.method, "--shader", args.shader,
-               "--group", tg, "--seeds", ",".join(map(str, seeds))] + (["--videos"] if args.videos else []) \
-            + ["--"] + passthrough
-        print(f"[{i + 1}/{len(groups)}] {tg}: {len(seeds)} scenes", flush=True)
-        rc = subprocess.call(cmd, cwd=str(REPO_ROOT))
-        if rc != 0:
-            print(f"  {tg}: child exited {rc} (finished scenes are saved; rerun to continue)", flush=True)
+        stalls = 0
+        while seeds and stalls < 2:
+            cmd = [sys.executable, "-m", "qap.week4.ig_graded", "--method", args.method, "--shader", args.shader,
+                   "--group", tg, "--seeds", ",".join(map(str, seeds))] + (["--videos"] if args.videos else []) \
+                + ["--"] + passthrough
+            print(f"[{i + 1}/{len(groups)}] {tg}: {len(seeds)} scenes", flush=True)
+            rc = subprocess.call(cmd, cwd=str(REPO_ROOT))
+            if rc == 0:
+                break
+            done = load_json(res_p) if res_p.exists() else {}
+            left = [s for s in seeds if f"{tg}/s{s}" not in done]
+            stalls = stalls + 1 if len(left) == len(seeds) else 0
+            seeds = left
+            print(f"  {tg}: child exited {rc} (crash or freeze), {len(left)} scenes left", flush=True)
+        skipped = skipped + 1 if stalls >= 2 else 0
+        if skipped >= 2:
+            raise SystemExit("two groups in a row finished no scene: see the stack above. Finished scenes are "
+                             "saved; resubmit to continue (another GPU or node may help)")
     done = load_json(res_p) if res_p.exists() else {}
     ok = [v.get("success") for v in done.values() if "success" in v]
     print(f"-> {res_p}: {len(done)} scenes, {sum(ok)}/{len(ok)} successes, "

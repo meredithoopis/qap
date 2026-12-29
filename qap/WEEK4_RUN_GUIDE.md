@@ -631,6 +631,11 @@ task-labelled pairs. It needs XSkill's stage-1 encoder, so run it after step 13 
   - Human videos are not decoded, so it loads faster than XSkill.
   - Everything else is identical to XSkill: the same encoder, data, schedule and `XS_EPOCHS`. It
     writes to `week4/baselines/ig_rhyme/train/` and resumes from `last.pt` like XSkill.
+- **Evaluation time and freezes:** XSkill took 1.7 min per scene (535 scenes: ~15 h; official: 400 episodes, ~11 h).
+  The first RHyME run (job 71779) froze before its first scene and sat there for 21 h. `ig_graded` now stops a scene
+  after `IG_SCENE_TIMEOUT` seconds (900), prints the stack of every thread and restarts the group with the scenes that
+  are left. It gives up after two groups in a row without a finished scene. Resubmitting continues from the saved
+  scenes. `ig_igsub` and `ig_official` do not depend on each other.
 - **Evaluation:** the same evaluator and flags as XSkill (`eval_xskill.py`). The policy sees the
   task's human video at test time. Output: `week4/baselines/ig_rhyme/{igsub.json,official/}`.
   It appears in the table as "RHyME (IG data, XSkill encoder)".
