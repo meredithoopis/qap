@@ -20,6 +20,7 @@ import numpy as np
 import sapien
 import torch
 from transforms3d.euler import euler2quat
+from transforms3d.quaternions import qmult
 
 from mani_skill.envs.tasks.tabletop.dual_tasks._046_put_box import TwoRobotPutBoxEnv
 from mani_skill.utils.building.actors.robotwin import get_model_id
@@ -48,15 +49,19 @@ def _bounds(v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 @register_env(ENV_ID, max_episode_steps=100)
 class TwoBoxesEnv(TwoRobotPutBoxEnv):
-    """pos_demo / pos_sub: table xy of the two boxes. right_yaw turns the unused right arm out of the way."""
+    """pos_demo / pos_sub: table xy of the two boxes. right_yaw turns the unused right arm out of the way.
+    release: (x, y, z, turn) release over the hinged box: the point in the box's own frame and how far the gripper
+    turns about the vertical (default: IG's point, no turn). `look` chooses it, because the food can land on the open
+    lid or wedge across the opening, which stands at an angle; it is the same in every condition."""
 
     def __init__(self, *args, condition: str = "oo", pos_demo=(-0.1, 0.0), pos_sub=(-0.1, 0.35),
-                 right_yaw: float = 0.9, **kwargs):
+                 right_yaw: float = 0.9, release=None, **kwargs):
         if condition not in CONDITIONS:
             raise ValueError(f"condition {condition} not in {CONDITIONS}")
         self.condition = condition
         self.pos_demo, self.pos_sub = np.asarray(pos_demo, float), np.asarray(pos_sub, float)
         self.right_yaw = float(right_yaw)
+        self.release = np.asarray([*DROP["demo"], 0.0] if release is None else release, float)
         self._region: Dict[str, Dict] = {}
         super().__init__(*args, **kwargs)
 
@@ -171,6 +176,18 @@ class TwoBoxesEnv(TwoRobotPutBoxEnv):
         slo, shi = _bounds(np.concatenate([box, tray, tray + [TRAY_OPEN_DX, 0.0]]))
         return dict(demo=np.r_[lo, hi], sub=np.r_[slo, shi])
 
+    def away_from_lid(self) -> np.ndarray:
+        """Unit vector on the table, in the hinged box's frame, that points from the open lid to the free side."""
+        body, lid = self._hinged_vertices()
+        mid = lambda v: sum(_bounds(v)) / 2                # noqa: E731
+        R = self.box1.pose.sp.to_transformation_matrix()[:3, :3]
+        d = (R.T @ (mid(body) - mid(lid)))[:2]
+        return d / (np.linalg.norm(d) + 1e-9)
+
+    def box_yaw(self) -> float:
+        R = self.box1.pose.sp.to_transformation_matrix()
+        return float(np.arctan2(R[1, 0], R[0, 0]))
+
     def sizes(self) -> Dict[str, object]:
         body, lid = self._hinged_vertices()
         f = np.ptp(self._food_local @ self.food.pose.sp.to_transformation_matrix()[:3, :3].T, axis=0)
@@ -196,8 +213,8 @@ class TwoBoxesEnv(TwoRobotPutBoxEnv):
 
 # ---------------------------------------------------------------------- planner
 def solve(env, option: str, seed: int) -> bool:
-    """Pick the food and release it over one box. Grasp and release poses are IG's; the carry goes over the
-    boxes (the two are side by side here). The same program for both boxes, and the lid is never touched.
+    """Pick the food and release it over one box. The grasp is IG's, the release over the hinged box is the one
+    `look` chose, and the carry goes over the boxes (the two are side by side here). The same program for both boxes, and the lid is never touched.
     Returns whether every motion could be planned; success is read from the recorded states."""
     from mani_skill.examples.motionplanning.panda.motionplanner import PandaArmMotionPlanningSolver
     from mani_skill.examples.motionplanning.panda.utils import compute_grasp_info_by_obb, get_actor_obb
@@ -216,21 +233,24 @@ def solve(env, option: str, seed: int) -> bool:
     move = lambda p: not isinstance(left.move_to_pose_with_screw(p, other_gripper_state=other), int)   # noqa: E731
 
     z_box = float(_np(base.box1.pose.p if option == "demo" else base.plasticbox.pose.p).reshape(-1)[2])
-    drop = np.r_[base.pos_demo if option == "demo" else base.pos_sub, z_box] + DROP[option]
+    off = base.box1.pose.sp.to_transformation_matrix()[:3, :3] @ base.release[:3] if option == "demo" else DROP["sub"]
+    drop = np.r_[base.pos_demo if option == "demo" else base.pos_sub, z_box] + off
     high = float(max(0.36, drop[2] + 0.10))
-    at = lambda xy, z: sapien.Pose(np.array([xy[0], xy[1], z]), grasp.q)       # noqa: E731
+    turn = base.release[3] if option == "demo" else 0.0
+    over = qmult(euler2quat(0.0, 0.0, turn), grasp.q)
+    at = lambda xy, z, q=over: sapien.Pose(np.array([xy[0], xy[1], z]), q)     # noqa: E731
 
     if not (move(grasp * sapien.Pose([0, 0, -0.1])) and move(grasp)):
         return False
     left.close_gripper(other_gripper_state=other)
-    ok = move(at(grasp.p[:2], high)) and move(at(drop[:2], high)) and move(at(drop[:2], drop[2]))
+    ok = move(at(grasp.p[:2], high, grasp.q)) and move(at(drop[:2], high)) and move(at(drop[:2], drop[2]))
     left.open_gripper(other_gripper_state=other)
     ok = ok and move(at(drop[:2], high))
     move(home)                                             # also gives the food time to settle
     return ok
 
 
-def make(condition: str, pos_demo, pos_sub, right_yaw: float = 0.9, render: bool = False):
+def make(condition: str, pos_demo, pos_sub, right_yaw: float = 0.9, release=None, render: bool = False):
     import os
 
     import gymnasium as gym
@@ -240,7 +260,8 @@ def make(condition: str, pos_demo, pos_sub, right_yaw: float = 0.9, render: bool
 
     set_level_flags("L0")
     kw = dict(obs_mode="none", control_mode="pd_joint_pos", sim_backend="physx_cpu", reward_mode="none",
-              condition=condition, pos_demo=tuple(pos_demo), pos_sub=tuple(pos_sub), right_yaw=right_yaw)
+              condition=condition, pos_demo=tuple(pos_demo), pos_sub=tuple(pos_sub), right_yaw=right_yaw,
+              release=None if release is None else tuple(float(x) for x in release))
     if render:
         kw["render_mode"] = "rgb_array"
     elif os.environ.get("QAP_RENDER_BACKEND"):

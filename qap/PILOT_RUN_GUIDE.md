@@ -3,7 +3,7 @@
 **Question.** Can the current distance model choose between several objects, where a simple "is it in reach?" rule
 cannot? Nothing is trained. PutBox is a calibration task, so no test task is used up.
 
-**Status: `look` has run on the server; `record` and `score` have not yet.** Every stage needs a GPU, because
+**Status: the first `look` ran on the server; the stricter one below, `record` and `score` have not yet.** Every stage needs a GPU, because
 SAPIEN cannot load the robot without a rendering device.
 
 ## The scene
@@ -21,7 +21,8 @@ The demonstrated hinged box and the substitute plastic box stand side by side, b
   would make "abstain" arguable. Say "locked" in the paper.
 - **Success is strict:** food released, inside the walls, below the rim. IG's own check accepts food lying on a lid.
 - **Positions swap** with every seed, so position gives no hint.
-- **One planner program for both boxes**, with IG's grasp and release poses.
+- **One planner program for both boxes.** The release over the hinged box is tuned by `look` (both boxes open, seeds
+  that are never recorded) and then the same in all four cases.
 - **Goal states of a box come from other seeds where that box is open**, so they never tell whether it is usable.
 
 ## Run
@@ -32,9 +33,10 @@ Commit and push, then pull on the server. One job at a time, read each log befor
 sbatch -J pilot_look --export=ALL,STAGE=look qap/scripts/pilot.sbatch
 ```
 
-It measures the boxes, tries up to 8 layouts with the planner, keeps the best one and draws every condition in
-`qap_runs/pilot/scenes.png`.
-**Go on only if** it ends with `layout ... -> .../layout.json`, no line says `UNEXPECTED`, and the pictures look right.
+It (1) tries up to 8 layouts, (2) tunes the release over the open hinged box, and (3) checks every case with 12 new
+attempts per box and draws them in `qap_runs/pilot/scenes.png`. It stops without a layout if any case is right less
+than 90% of the time.
+**Go on only if** it ends with `OK: every case is right ...` and the pictures look right.
 
 ```bash
 sbatch -J pilot_record --export=ALL,STAGE=record qap/scripts/pilot.sbatch

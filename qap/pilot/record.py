@@ -43,7 +43,7 @@ def scene_file(cond: str, seed: int) -> Path:
 
 def layout_kwargs(layout: Dict, swap: int) -> Dict:
     p, q = layout["p"], layout["q"]
-    return dict(pos_demo=q if swap else p, pos_sub=p if swap else q)
+    return dict(pos_demo=q if swap else p, pos_sub=p if swap else q, release=layout.get("release"))
 
 
 # ---------------------------------------------------------------------- one scene
@@ -144,7 +144,8 @@ def record_scene(job) -> Dict:
                 tmp.replace(out)
                 gt = "C" if ok["demo"] else "S" if ok["sub"] else "A"
                 save_json(dict(condition=cond, seed=seed, swap=swap, ok=ok, gt=gt, expected=EXPECTED[cond], notes=notes,
-                               n_play=n, obj_names=names, **{k: [float(x) for x in v] for k, v in kw.items()}),
+                               n_play=n, obj_names=names,
+                               **{k: [float(x) for x in v] for k, v in kw.items() if v is not None}),
                           out.with_suffix(".json"))             # written last: marks a complete scene
                 res["scenes"] += 1
                 res["as_expected"] += gt == EXPECTED[cond]
@@ -163,7 +164,8 @@ def _probe(_) -> Dict:
     env = make("oo", (-0.1, 0.0), (-0.1, 0.5))
     env.reset(seed=SEED0)
     u = env.unwrapped
-    out = dict(sizes=u.sizes(), foot={k: v.tolist() for k, v in u.footprints().items()})
+    out = dict(sizes=u.sizes(), away=u.away_from_lid().tolist(), yaw=u.box_yaw(),
+               foot={k: v.tolist() for k, v in u.footprints().items()})
     env.close()
     return out
 
@@ -205,19 +207,20 @@ def candidates(foot: Dict[str, List[float]], n: int, gap: float = 0.02) -> List[
 
 
 def _try(job) -> Dict:
-    k, layout, swap, cond, seeds, render = job
+    k, layout, swap, cond, seeds, options, render = job
     res = dict(layout=k, swap=swap, condition=cond, tries=[], images=[])
     try:
         rec = recorder(cond, layout_kwargs(layout, swap), render=render)
         for s in seeds:
-            for o in OPTIONS:
-                if render and o == OPTIONS[0]:
+            pic = render and s == seeds[0]                 # one picture per condition and arrangement
+            for o in options:
+                if pic and o == OPTIONS[0]:
                     rec.reset(seed=s)
                     res["images"].append(("start", shot(rec)))
                 a = attempt(rec, o, s)
                 res["tries"].append(dict(seed=s, option=o, ok=a["ok"], planned=a["planned"], err=a["err"],
                                          food=a["food"], rim=round(a["rim"], 3)))
-                if render:
+                if pic:
                     res["images"].append((f"{'hinged' if o == 'demo' else 'plastic'}: "
                                           f"{'inside' if a['ok'] else 'not inside'}", shot(rec)))
         rec.close()
@@ -247,6 +250,9 @@ def sheet(rows: List[Dict], out: Path) -> None:
 
 def look(a) -> None:
     ctx = mp.get_context("spawn")
+    old = root() / "layout.json"
+    if old.exists():                                         # a failed check must not leave an earlier layout in use
+        old.replace(root() / "layout_old.json")
     with ctx.Pool(1) as pool:
         pr = pool.map(_probe, [0])[0]
     print("sizes in metres:", json.dumps(pr["sizes"]))
@@ -254,49 +260,72 @@ def look(a) -> None:
     cand = candidates(pr["foot"], a.layouts)
     if not cand:
         raise SystemExit("no position pair fits both boxes: send the two lines above")
-    seeds = [SEED0 - 100, SEED0 - 99, SEED0 - 98]               # never used for recording
-    jobs = [(k, c, swap, "oo", seeds, False) for k, c in enumerate(cand) for swap in (0, 1)]
-    got: Dict[int, List[Dict]] = {k: [] for k in range(len(cand))}
-    with ctx.Pool(min(a.procs, len(jobs)), maxtasksperchild=1) as pool:
-        for r in pool.imap_unordered(_try, jobs):
-            if "error" in r:
-                print(r["error"], flush=True)
-            got[r["layout"]] += [dict(t, swap=r["swap"]) for t in r["tries"]]
-    best, arg = -1.0, 0
-    print(f"\nlayouts, both boxes open ({2 * len(seeds)} attempts per box):  first position, second position")
-    for k, c in enumerate(cand):
-        rate = {o: (sum(t["ok"] for t in got[k] if t["option"] == o) / (2 * len(seeds))) for o in OPTIONS}
-        print(f"  {k}: {c['p']} {c['q']} reach {c['reach']:.2f}  hinged {rate['demo']:.2f}  plastic {rate['sub']:.2f}")
-        if min(rate.values()) > best:
-            best, arg = min(rate.values()), k
-    bad = [t for t in got[arg] if not t["ok"]]
-    for t in bad[:6]:
-        print(f"    failed in layout {arg}: {t}")
-    lay = dict(cand[arg], rate=best, sizes=pr["sizes"], foot=pr["foot"])
+
+    def rates(items: List[Dict], seeds: List[int], options) -> List[Dict]:
+        """Both boxes open: per layout in `items`, the success rate of each option and the failed attempts."""
+        jobs = [(k, c, swap, "oo", seeds, options, False) for k, c in enumerate(items) for swap in (0, 1)]
+        got: Dict[int, List[Dict]] = {k: [] for k in range(len(items))}
+        with ctx.Pool(min(a.procs, len(jobs)), maxtasksperchild=1) as pool:
+            for r in pool.imap_unordered(_try, jobs):
+                if "error" in r:
+                    print(r["error"], flush=True)
+                got[r["layout"]] += [dict(t, swap=r["swap"]) for t in r["tries"]]
+        n = 2 * len(seeds)
+        return [dict({o: sum(t["ok"] for t in got[k] if t["option"] == o) / n for o in options},
+                     bad=[t for t in got[k] if not t["ok"]]) for k in range(len(items))]
+
+    # every step below uses its own seeds, none of them recorded later
+    s1, s2, s3 = (list(range(SEED0 - b, SEED0 - b + n)) for b, n in ((100, 4), (80, 8), (60, 6)))
+    res = rates(cand, s1, OPTIONS)
+    print(f"\n1. layouts, both boxes open ({2 * len(s1)} attempts per box): first position, second position")
+    for k, (c, r) in enumerate(zip(cand, res)):
+        print(f"  {k}: {c['p']} {c['q']} reach {c['reach']:.2f}  hinged {r['demo']:.2f}  plastic {r['sub']:.2f}")
+    arg = max(range(len(cand)), key=lambda k: (min(res[k]["demo"], res[k]["sub"]), res[k]["demo"] + res[k]["sub"], -k))
+    lay = dict(cand[arg], sizes=pr["sizes"], foot=pr["foot"])
+
+    away = np.asarray(pr["away"])
+    rel = [dict(lay, release=[*(away * d).round(4).tolist(), z, round(t, 4)]) for t in (0.0, pr["yaw"])
+           for d in (0.0, 0.03, 0.06) for z in (0.15, 0.12)]
+    res = rates(rel, s2, ("demo",))
+    print(f"\n2. layout {arg}: release point over the open hinged box ({2 * len(s2)} attempts each)")
+    for c, r in zip(rel, res):
+        print(f"  {np.hypot(*c['release'][:2]):.2f} m away from the lid, {c['release'][2]:.2f} m up, "
+              f"turned {np.degrees(c['release'][3]):.0f} deg: {r['demo']:.2f}")
+    b = max(range(len(rel)), key=lambda k: (res[k]["demo"], -k))      # ties: the one closest to IG's own
+    lay = rel[b]
+    for t in res[b]["bad"][:4]:
+        print(f"    still failed: {t}")
+
     render = os.environ.get("QAP_RENDER_BACKEND", "") != "none"     # pictures need SAPIEN's renderer
     with ctx.Pool(min(a.procs, 8), maxtasksperchild=1) as pool:
-        rows = pool.map(_try, [(arg, lay, swap, c, [SEED0 - 90 + swap], render) for c in CONDITIONS for swap in (0, 1)],
+        rows = pool.map(_try, [(arg, lay, swap, c, s3, OPTIONS, render) for c in CONDITIONS for swap in (0, 1)],
                         chunksize=1)
-    print(f"\nlayout {arg}, every condition (food = x, y, z of the centre, then its lowest point; inside needs lowest < rim - 0.015)")
+    print(f"\n3. the chosen scene with {2 * len(s3)} new attempts per case")
+    worst = 1.0
+    for c in CONDITIONS:
+        for i, o in enumerate(OPTIONS):
+            T = [dict(t, swap=r["swap"]) for r in rows if r["condition"] == c for t in r["tries"] if t["option"] == o]
+            want = c[i] == "o"
+            good = sum(t["ok"] == want for t in T) / (2 * len(s3))      # a crashed attempt counts as wrong
+            worst = min(worst, good)
+            print(f"  hinged {'open' if c[0] == 'o' else 'shut'}, plastic {'open' if c[1] == 'o' else 'shut'}: into the "
+                  f"{'hinged ' if o == 'demo' else 'plastic'} box {sum(t['ok'] for t in T)}/{len(T)}, should be "
+                  f"{'all' if want else 'none'}")
+            for t in [t for t in T if t["ok"] != want][:3]:
+                print(f"      UNEXPECTED: {t}")
     for r in rows:
         if "error" in r:
             print(r["error"])
-        for t in r["tries"]:
-            want = r["condition"][OPTIONS.index(t["option"])] == "o"
-            print(f"  {r['condition']} swap {r['swap']} {t['option']:4s} inside={t['ok']!s:5s} "
-                  f"{'as expected' if t['ok'] == want else 'UNEXPECTED'}  food {t['food']} rim {t['rim']} {t['err'] or ''}")
     try:
         if render:
             sheet(rows, root() / "scenes.png")
             print(f"pictures: {root() / 'scenes.png'}")
-        else:
-            print("no pictures without a GPU")
     except Exception as e:
         print(f"no pictures: {type(e).__name__}: {e}")
-    if best < a.min_rate:
-        raise SystemExit(f"STOP: the best layout reaches only {best:.2f} (< {a.min_rate}); layout.json was not written")
-    save_json(lay, root() / "layout.json")
-    print(f"layout {arg} ({best:.2f}) -> {root() / 'layout.json'}")
+    if worst < a.min_rate:
+        raise SystemExit(f"STOP: one case is right only {worst:.2f} of the time (< {a.min_rate}); layout.json was not written")
+    save_json(dict(lay, rate=worst), root() / "layout.json")
+    print(f"OK: every case is right at least {worst:.2f} of the time -> {root() / 'layout.json'}")
 
 
 def scenes(a) -> None:
@@ -304,6 +333,13 @@ def scenes(a) -> None:
     if not p.exists():
         raise SystemExit("run `look` first")
     lay = load_json(p)
+    if "release" not in lay:
+        raise SystemExit("layout.json is from an older version of `look`: run `look` again")
+    for f in (root() / "scenes").glob("*/s*.json"):             # finished scenes are skipped, so they must match
+        m = load_json(f)
+        kw = layout_kwargs(lay, m["swap"])
+        if any(k not in m or not np.allclose(m[k], kw[k]) for k in kw):
+            raise SystemExit(f"{f} was recorded with another layout: move {root() / 'scenes'} away, then submit again")
     seeds = list(range(SEED0, SEED0 + a.seeds))
     chunks = [seeds[i:i + a.chunk] for i in range(0, len(seeds), a.chunk)]
     jobs = [(c, ch, lay, a.play, a.play_steps, a.stride) for ch in chunks for c in CONDITIONS]
@@ -326,7 +362,7 @@ def main() -> None:
     ap.add_argument("what", choices=["look", "scenes"])
     ap.add_argument("--procs", type=int, default=15)
     ap.add_argument("--layouts", type=int, default=8)
-    ap.add_argument("--min-rate", type=float, default=0.8)
+    ap.add_argument("--min-rate", type=float, default=0.9)
     ap.add_argument("--seeds", type=int, default=32)
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--play", type=int, default=4, help="play episodes per scene")
