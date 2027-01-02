@@ -60,7 +60,8 @@ REALISE_ALL = {"ig_act": "IG ACT/DINOv2", "ig_dp": "IG DP/DINOv2", "ig_xskill": 
 NAMES = {"sap": "QAP (oracle intent)", "sap_perc_bank": "QAP (perceived, bank)",
          "sap_perc_play": "QAP (perceived, play)", "orca_chain": "ORCA chain (no drops)",
          "dropdtw_dtheta": "Drop-DTW (d_theta, percentile)", "pot": "Partial OT (unordered)",
-         "vlm_scene": "VLM chooser", "oracle": "Oracle labels"}
+         "vlm_scene": "VLM chooser", "oracle": "Oracle labels",
+         "rule_names": "Rule: names", "rule_reach": "Rule: names + reach"}
 
 
 def scene_key(st: Dict) -> str:
@@ -134,6 +135,9 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
     if not ip.exists() or not lp.exists():
         return None
     inst, L = load_json(ip), load_json(lp)["labels"]
+    xp = sub("week4") / f"labels_extra_{split}.json"          # the two simple rules (qap.week4.extra)
+    if xp.exists():
+        L.update({k: v for k, v in load_json(xp)["labels"].items() if k in ("rule_names", "rule_reach")})
     ex = {(t, e): (load_json(exec_file(t, e)) if exec_file(t, e).exists() else {}) for t in TIERS for e in EXECUTORS}
     st_tabs = {}
     for title, name in STATE_EXECUTORS.items():

@@ -86,6 +86,39 @@ sbatch -J pilot_why --export=ALL,STAGE=why qap/scripts/pilot.sbatch
 Results: the log and `qap_runs/pilot/WHY.md`. Any changed scene needs new seeds and limits fixed before it runs, and the
 first result stays on record.
 
+What it showed (2027-01-02, 64 shut/open pairs per box):
+
+- **Lid: ignored.** Giving the shut scene the open lid's features leaves the price the same (AUC 0.50 direct, 0.52
+  graph). Even the real open scene is hardly cheaper (0.54).
+- **Tray: mostly the "cannot move" flag.** Changing only that flag cuts the median price from 15158 to 3568 (direct).
+  Moving only the tray to its open place raises it to 25289. With the flag equal, the place still matters somewhat
+  (3568 to 2235).
+- **Not the thresholds.** The best tau and lambda picked on the test seeds themselves reach at most 0.492.
+
+**Decision: this pilot is not extended to test tasks.** QAP's lead over the reach rule (0.428 vs 0.222) comes mostly
+from that flag, so it is not evidence that QAP understands which box is usable. It is not proof of the opposite either:
+one task, two boxes, one kind of unusable object (a shut lid), and a lock that the state does not show.
+
+## Does the model know the robot's reach?
+
+**Why.** Every abstain scene of IG-Sub parks the substitute 2.5 m away, so a reach rule nearly copies the labels (0.987
+against QAP's 0.950). Scenes with the object near the edge of reach would be a harder and fairer test. They are only
+worth recording if the frozen model sees where reach ends.
+
+```bash
+sbatch -J pilot_reach --export=ALL,STAGE=reach qap/scripts/pilot.sbatch
+```
+
+About 10 minutes, no simulator, calibration tasks only. It moves the object that must be grasped, in the model's input,
+and prices the step the way G4 is priced. Moves of the same length are compared, one ending inside reach (at most 0.70 m
+from a base) and one outside (at least 0.90 m), so a price that only follows the movement scores 0.5.
+
+Limits fixed before the first run: matched AUC of the graph price at least 0.80, lower end of its interval above 0.65,
+at least two tasks compared. All pass: record edge-of-reach scenes. Otherwise: do not.
+
+It edits the input, so it tests the distance model only. In real scenes the recorded play would differ as well.
+Results: the log and `qap_runs/pilot/REACH.md`.
+
 ## Limits
 
 - One task and two boxes: a go / no-go test, not a result for the paper.

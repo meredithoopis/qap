@@ -334,6 +334,7 @@ other values with `--export=ALL,STAGE=pose,FP_ENV=…,FP_ROOT=…`).
 | 13 | IG ACT / DP / XSkill: train, IG-Sub, official | `STAGE=ig_train` / `ig_igsub` / `ig_official`, `METHOD=act|dp|xskill` | yes | IG data | training: hours to a day each |
 | 13b | RHyME: pairing + stage 2, IG-Sub, official | same stages, `METHOD=rhyme` | yes | 13 (XSkill stage 1) | pairing a few h; stage 2 ~1 day per epoch |
 | 13c | ZILOT: train, then plan with oracle / naive goals | `STAGE=zilot_train` / `zilot_eval`, `MAPPING=oracle|naive` | yes | Week 1 episodes; naive: perception tokens | ~6–10 h train; ~6 h per mapping |
+| 13d | additions: rules, perceived fix, perceived baselines, per task | `STAGE=extra` | no¹ | 9 and the perceived costs | minutes |
 | 14 | main table | `STAGE=table` | no¹ | any subset of the above | < 1 min |
 
 ¹ CPU work. Add `--gres=none` to `sbatch` if a GPU is hard to get.
@@ -736,6 +737,28 @@ spaces and goal mappings are in `qap/week4/zilot.py`.
   - The oracle goals come from the planner, so an oracle row on a scene where the planner fails
     (for example G4) follows a failed trajectory.
   - Naive goals carry no event bits, so pouring-type steps cannot be specified by them.
+
+### 13d. Additions (`STAGE=extra`)
+
+```bash
+sbatch -J w4_extra --gres=none --export=ALL,STAGE=extra qap/scripts/week4.sbatch
+```
+
+CPU, a few minutes. Needs the labels (step 9) and the perceived costs; trains and rolls out nothing. It writes
+`week4/EXTRA.md`. Run the table (step 14) after it: the two rules then appear in the main table too.
+
+- **Perceived QAP, fixed.** When perception finds no reachable goal, the step is no longer dropped at once. It is priced
+  by the cost of reaching the object, against a threshold of its own (same alpha). Calib decides between `abstain` (the
+  old behaviour), `entry` and `realise`; val and test are only reported. The old rows stay in the table.
+- **Rules.** `names` and `names + reach`. The reach rule measures object positions at reset; its radius is set on calib.
+  It never reads the grade.
+- **Drop-DTW and partial OT with perceived intent**, without and with the same fix, each tuned on calib. ORCA never
+  abstains, so its row is the same for both kinds of intent.
+- **Per task**, with intervals that resample the tasks as well.
+- **Same policy, different labels**, with paired intervals.
+
+Check first: no `self-check failed` (the old perceived rows must equal `labels_<split>.json`), and in part 3 the G4 rows:
+"realised after" should stay low there, because those steps cannot be done.
 
 ### 14. Table (`STAGE=table`)
 

@@ -35,6 +35,7 @@
 #     sbatch -J w4_zilot_o   --export=ALL,STAGE=zilot_eval,MAPPING=oracle  qap/scripts/week4.sbatch   # IG-Sub + official
 #     sbatch -J w4_zilot_n   --export=ALL,STAGE=zilot_eval,MAPPING=naive   qap/scripts/week4.sbatch   # IG-Sub only
 #   table (CPU)
+#     sbatch -J w4_extra     --export=ALL,STAGE=extra --gres=none qap/scripts/week4.sbatch   # rules, perceived fix, per task
 #     sbatch -J w4_table     --export=ALL,STAGE=table --gres=none qap/scripts/week4.sbatch
 #
 # Log: <job-name>_<jobid>.out. Chain without watching: --dependency=afterok:<previous jobid>
@@ -204,6 +205,8 @@ case "$STAGE" in
     done ;;
   labels)     # 4.6: labels of every labelling method (CPU, minutes)
     python -m qap.week4.labels ;;
+  extra)      # additions: simple rules, perceived QAP fix, perceived baselines, per-task results (CPU, minutes)
+    python -m qap.week4.extra ;;
   gc_train)   # 4.7a: goal-conditioned action-chunking executor (alternative to AWR)
     need_gpu
     python -m qap.week4.gc_act --steps "${GC_STEPS:-100000}" ;;
