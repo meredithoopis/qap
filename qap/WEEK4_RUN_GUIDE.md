@@ -748,17 +748,25 @@ CPU, a few minutes. Needs the labels (step 9) and the perceived costs; trains an
 `week4/EXTRA.md`. Run the table (step 14) after it: the two rules then appear in the main table too.
 
 - **Perceived QAP, fixed.** When perception finds no reachable goal, the step is no longer dropped at once. It is priced
-  by the cost of reaching the object, against a threshold of its own (same alpha). Calib decides between `abstain` (the
-  old behaviour), `entry` and `realise`; val and test are only reported. The old rows stay in the table.
+  by the cost of reaching the object, against a threshold of its own (same alpha): the row "by reach cost". The row
+  "calib's choice" takes whichever of `abstain` (the old behaviour), `entry` (reach cost) and `realise` (always act) is
+  best on calib. Report both, and the old row.
 - **Rules.** `names` and `names + reach`. The reach rule measures object positions at reset; its radius is set on calib.
   It never reads the grade.
 - **Drop-DTW and partial OT with perceived intent**, without and with the same fix, each tuned on calib. ORCA never
   abstains, so its row is the same for both kinds of intent.
 - **Per task**, with intervals that resample the tasks as well.
 - **Same policy, different labels**, with paired intervals.
+- **Drop-DTW + used-once rule.** Of two realised steps that share a consumable only the cheaper one is kept, as in QAP;
+  the price is tuned again on calib. Every step has one candidate match here, so this is QAP with a tuned limit
+  (2 * price) instead of the conformal one. Part 1 prints the share of instances where the two agree; it must be 1.
+- **All goal heads** (part 7): the perceived rows for 1, 2 and 3 contexts and 3 seeds each, every setting per goal head
+  on calib. Needs the costs of week5 `STAGE=contexts` (part of `quick`); missing ones are named and left out.
 
-Check first: no `self-check failed` (the old perceived rows must equal `labels_<split>.json`), and in part 3 the G4 rows:
-"realised after" should stay low there, because those steps cannot be done.
+Check first: no `self-check failed` (the old perceived rows must equal `labels_<split>.json`), and in part 3 the G4 rows,
+steps that cannot be done: a good rule realises few of them. In the first run (2027-01-02) calib chose `realise`, which
+accepted 69% of them on test (bank). That row is a default ("when unsure, act"), not a judgement; say so wherever it is
+quoted. Part 6 shows per task and scene type which steps QAP drops or wrongly accepts.
 
 ### 14. Table (`STAGE=table`)
 

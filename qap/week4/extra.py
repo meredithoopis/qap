@@ -7,7 +7,9 @@
      abstain   drop these steps (the Week 4 behaviour)
      entry     realise if r_entry <= tau_entry
      realise   always realise them
-   The mode is chosen on CALIB (macro-F1); val and test are only reported.
+   Two rows: "default: act" (`realise`) and "by reach cost" (`entry`), both fixed in advance or on CALIB and both
+   reported. The first run (2027-01-02) chose `realise` on calib by a small margin, and that mode accepts every step
+   without a goal, also the impossible ones. So it is a default, not a judgement, and must be described as one.
 2. Simple rules, with no learned part. Both know each scene's object category, as every method here does, and remember
    which consumable is used up.
      rule_names   never abstain except on a used consumable
@@ -18,6 +20,11 @@
    ORCA never abstains, so its labels do not depend on the intent.
 4. Results per task, with intervals that resample the tasks as well as the instances.
 5. The same policies under different labels, with paired intervals.
+6. Drop-DTW with the used-once rule (`*_once`): after the alignment, of two realised steps that share a consumable only
+   the cheaper one is kept, as in QAP; its price is tuned again on calib. Every step has one candidate match here, so
+   Drop-DTW realises a step iff its cost is at most dx + dz = 2 * price: with the rule it is QAP with a tuned price.
+7. The perceived rows for every trained goal head (1, 2, 3 contexts x 3 seeds, Week 5), all settings per goal head on
+   calib. Week 4 used one of them (3 contexts, seed 0).
 
 -> week4/EXTRA.md, week4/extra.json, week4/labels_extra_<split>.json   (table.py adds the two rules to its table)
 
@@ -34,13 +41,14 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from qap.common.io import load_json, save_json
-from qap.common.paths import sub
+from qap.common.paths import data_root, sub
 from qap.multistep.evaluate import VARIANTS, Costs, f1_scores, flat, resolve_capacity
 from qap.multistep.stepbank import scene_path
 from qap.pilot.reach import bases
 from qap.sap.conformal import conformal_tau
 from qap.week4.labels import PerceivedCosts, run_dropdtw_dtheta, run_pot, scene_label, tune
 from qap.week4.table import lookup, scene_key
+from qap.week5 import runs
 from qap.week5.core import sap_labels
 from qap.week5.stats import LAB, NF, Boot, count, metrics, planner_ok
 
@@ -51,15 +59,22 @@ MODES = ("abstain", "entry", "realise")
 POOLS = ("bank", "play")
 POLICIES = {"state ACT": "state_act", "state DP": "state_dp", "IG DP": "ig_dp", "IG ACT": "ig_act"}
 NAMES = {"orca_chain": "never abstain (ORCA)", "rule_names": "Rule: names", "rule_reach": "Rule: names + reach",
-         "sap": "QAP, true goal", "dropdtw_dtheta": "Drop-DTW, true goal", "pot": "Partial OT, true goal",
+         "sap": "QAP, true goal", "dropdtw_dtheta": "Drop-DTW, true goal",
+         "dropdtw_once": "Drop-DTW + used-once rule, true goal", "pot": "Partial OT, true goal",
          "vlm_scene": "VLM chooser"}
 for _p in POOLS:
-    NAMES.update({f"sap_perc_{_p}": f"QAP, perceived ({_p})", f"sap_perc_{_p}_fix": f"QAP, perceived ({_p}), fixed",
+    NAMES.update({f"sap_perc_{_p}": f"QAP, perceived ({_p})", f"sap_perc_{_p}_entry": f"QAP, perceived ({_p}), no goal: by reach cost",
+                  f"sap_perc_{_p}_fix": f"QAP, perceived ({_p}), no goal: calib's choice",
                   f"sap_perc_{_p}_ceiling": f"  (true goal only where none was found, {_p})",
                   f"dropdtw_perc_{_p}": f"Drop-DTW, perceived ({_p})",
                   f"dropdtw_perc_{_p}_fix": f"Drop-DTW, perceived ({_p}), fixed",
+                  f"dropdtw_perc_{_p}_fix_once": f"Drop-DTW + used-once rule, perceived ({_p}), fixed",
                   f"pot_perc_{_p}": f"Partial OT, perceived ({_p})",
                   f"pot_perc_{_p}_fix": f"Partial OT, perceived ({_p}), fixed"})
+
+HEAD_ROWS = {"old": "QAP, no goal: drop (Week 5 rows)", "entry": "QAP, no goal: by reach cost",
+             "fix": "QAP, no goal: calib's choice", "dtw": "Drop-DTW, same fix",
+             "dtw_once": "Drop-DTW + used-once rule, same fix"}
 
 
 # ---------------------------------------------------------------------- prices
@@ -93,6 +108,48 @@ def feasible(inst: List[Dict], R: Prices) -> np.ndarray:
 
 def macro(inst: List[Dict], P: Preds) -> float:
     return f1_scores(*flat(inst, P))["macro_f1"]
+
+
+# ---------------------------------------------------------------------- Drop-DTW with the used-once rule
+def dropdtw(inst: List[Dict], R: Prices, price: float, once: bool) -> Preds:
+    P = run_dropdtw_dtheta(inst, R, price)
+    if once:
+        for x in inst:
+            groups = defaultdict(list)
+            for j, st in enumerate(x["steps"]):
+                if st.get("cap_id") and P[x["id"]][j] != "A":
+                    groups[st["cap_id"]].append(j)
+            for js in groups.values():
+                for j in sorted(js, key=lambda j: R[x["id"]][j])[1:]:
+                    P[x["id"]][j] = "A"
+    return P
+
+
+def dropdtw_price(calib: List[Dict], R: Prices, once: bool) -> float:
+    """The Week 4 tuning: percentiles of the finite calib costs, macro-F1 on calib."""
+    fin = np.concatenate([v[np.isfinite(v)] for v in R.values()])
+    grid = [float(np.percentile(fin, q)) for q in range(5, 100, 5)] if len(fin) else [INF]
+    return tune(grid, lambda g: dropdtw(calib, R, g, once), calib)
+
+
+# ---------------------------------------------------------------------- one perceived tier, settings from calib
+class Perceived:
+    def __init__(self, pool: str, I: Dict[str, List[Dict]], alpha: float):
+        self.I, pc = I, PerceivedCosts(pool)
+        self.Rg = {s: per_step(I[s], pc.reach) for s in I}
+        self.Re = {s: per_step(I[s], lambda st: entry_cost(pc, st)) for s in I}
+        fg = feasible(I["calib"], self.Rg["calib"])
+        self.no_goal = float(np.mean(~np.isfinite(fg)))
+        self.tau = conformal_tau(fg[np.isfinite(fg)], alpha)
+        self.tau_entry = conformal_tau(feasible(I["calib"], self.Re["calib"]), alpha)
+        self.calib = {m: macro(I["calib"], self.labels("calib", m)) for m in MODES}
+        self.mode = max(MODES, key=lambda m: self.calib[m])
+
+    def prices(self, s: str, mode: str) -> Prices:
+        return merged(self.Rg[s], self.Re[s], self.tau, self.tau_entry, mode)
+
+    def labels(self, s: str, mode: str) -> Preds:
+        return sap_labels(self.I[s], self.prices(s, mode), 1.0)
 
 
 # ---------------------------------------------------------------------- rules
@@ -197,48 +254,81 @@ def main() -> None:
     oracle = Costs()
     true_cost = lambda st: oracle.reach(st["task"], st["grade"], st["seed"], VARIANTS["sap"])     # noqa: E731
     tau_true = float(W4["test"]["info"]["tau"]["sap"])
+    T = {s: per_step(I[s], true_cost) for s in I}
+    for once, key in ((False, "dropdtw_dtheta"), (True, "dropdtw_once")):
+        p = dropdtw_price(I["calib"], T["calib"], once)
+        for s in W4:
+            P = dropdtw(I[s], T[s], p, once)
+            if key in L[s] and P != L[s][key]:
+                raise SystemExit(f"self-check failed: {key} on {s} differs from week4/labels_{s}.json")
+            L[s][key] = P
+            if once:             # one candidate per step: the alignment is the rule "cost <= 2 * price"
+                same = np.mean([P[k] == v for k, v in sap_labels(I[s], T[s], 2 * p).items()])
+                say(f"- Drop-DTW + used-once rule, {s}: limit 2 * price = {2 * p:.0f} (QAP: tau = {tau_true:.0f}); "
+                    f"{same:.4f} of the instances get the labels of QAP with that limit")
+                res["chosen"][key] = dict(price=p)
     nogoal: Dict[str, Dict[str, Prices]] = {}
     for pool in POOLS:
-        pc = PerceivedCosts(pool)
-        if not pc.dir.exists() or f"sap_perc_{pool}" not in L["test"]:
+        if not PerceivedCosts(pool).dir.exists() or f"sap_perc_{pool}" not in L["test"]:
             say(f"- perceived ({pool}): no files, skipped")
             continue
-        Rg = {s: per_step(I[s], pc.reach) for s in I}
-        Re = {s: per_step(I[s], lambda st: entry_cost(pc, st)) for s in I}
-        nogoal[pool] = Rg
-        fg = feasible(I["calib"], Rg["calib"])
-        tau_g = conformal_tau(fg[np.isfinite(fg)], a.alpha)
-        tau_e = conformal_tau(feasible(I["calib"], Re["calib"]), a.alpha)
+        Q = Perceived(pool, I, a.alpha)
+        nogoal[pool], mode = Q.Rg, Q.mode
         # self-check: "abstain" must be the Week 4 row
         for s in W4:
-            old = sap_labels(I[s], merged(Rg[s], Re[s], tau_g, tau_e, "abstain"), 1.0)
+            old = Q.labels(s, "abstain")
             bad = sum(old[k] != v for k, v in L[s][f"sap_perc_{pool}"].items())
             if bad:
                 raise SystemExit(f"self-check failed: {bad} instances of {s} differ from week4/labels_{s}.json "
                                  f"(sap_perc_{pool}); rerun STAGE=labels with the same --alpha")
-        cal = {m: macro(I["calib"], sap_labels(I["calib"], merged(Rg["calib"], Re["calib"], tau_g, tau_e, m), 1.0))
-               for m in MODES}
-        mode = max(MODES, key=lambda m: cal[m])
-        say(f"- perceived ({pool}): no reachable goal for {np.mean(~np.isfinite(fg)):.2f} of the feasible calib steps; "
-            f"tau = {tau_g:.0f}, tau_entry = {tau_e:.0f}; macro-F1 on calib: "
-            + ", ".join(f"{m} {v:.3f}" for m, v in cal.items()) + f" -> **{mode}**")
-        res["chosen"][pool] = dict(mode=mode, calib=cal, tau=tau_g, tau_entry=tau_e)
-        fixed = {s: merged(Rg[s], Re[s], tau_g, tau_e, mode) for s in I}
-        raw = {s: merged(Rg[s], Re[s], tau_g, tau_e, "abstain") for s in I}
+        say(f"- perceived ({pool}): no reachable goal for {Q.no_goal:.2f} of the feasible calib steps; "
+            f"tau = {Q.tau:.0f}, tau_entry = {Q.tau_entry:.0f}; macro-F1 on calib: "
+            + ", ".join(f"{m} {v:.3f}" for m, v in Q.calib.items()) + f" -> **{mode}**")
+        res["chosen"][pool] = dict(mode=mode, calib=Q.calib, tau=Q.tau, tau_entry=Q.tau_entry)
+        fixed, raw = {s: Q.prices(s, mode) for s in I}, {s: Q.prices(s, "abstain") for s in I}
         for s in W4:
             L[s][f"sap_perc_{pool}_fix"] = sap_labels(I[s], fixed[s], 1.0)
-            T = per_step(I[s], true_cost)
-            top = {k: np.where(np.isfinite(v), v, units(T[k], tau_true)) for k, v in raw[s].items()}
+            L[s][f"sap_perc_{pool}_entry"] = Q.labels(s, "entry")
+            top = {k: np.where(np.isfinite(v), v, units(T[s][k], tau_true)) for k, v in raw[s].items()}
             L[s][f"sap_perc_{pool}_ceiling"] = sap_labels(I[s], top, 1.0)
         for tag, Z in (("", raw), ("_fix", fixed)):
-            fin = np.concatenate([v[np.isfinite(v)] for v in Z["calib"].values()])
-            grid = sorted({float(np.percentile(fin, q)) for q in range(5, 100, 5)}) if len(fin) else [INF]
-            p = tune(grid, lambda g: run_dropdtw_dtheta(I["calib"], Z["calib"], g), I["calib"])
+            p = dropdtw_price(I["calib"], Z["calib"], False)
             f = tune([round(0.1 * i, 1) for i in range(1, 11)], lambda g: run_pot(I["calib"], Z["calib"], g), I["calib"])
             res["chosen"][pool][f"tuned{tag}"] = dict(dropdtw=p, pot=f)
             for s in W4:
                 L[s][f"dropdtw_perc_{pool}{tag}"] = run_dropdtw_dtheta(I[s], Z[s], p)
                 L[s][f"pot_perc_{pool}{tag}"] = run_pot(I[s], Z[s], f)
+        p = dropdtw_price(I["calib"], fixed["calib"], True)
+        res["chosen"][pool]["dropdtw_once"] = p
+        for s in W4:
+            L[s][f"dropdtw_perc_{pool}_fix_once"] = dropdtw(I[s], fixed[s], p, True)
+
+    # every goal head of Week 5: heads[contexts][row][split] = [labels of each seed]
+    heads: Dict[int, Dict[str, Dict[str, List[Preds]]]] = {}
+    seeds_done: Dict[int, List[int]] = {}
+    for c in (3, 2, 1):
+        for sd in (0, 1, 2):
+            pool = runs.context_pool(c, sd)
+            if not (data_root() / "week4" / f"costs_perceived_{pool}" / "summary.json").exists():
+                say(f"- goal head with {c} contexts, seed {sd}: no costs, left out (week5 STAGE=contexts)")
+                continue
+            Q = Perceived(pool, I, a.alpha)
+            fixed = {s: Q.prices(s, Q.mode) for s in I}
+            p0, p1 = (dropdtw_price(I["calib"], fixed["calib"], o) for o in (False, True))
+            say(f"- goal head with {c} contexts, seed {sd}: no reachable goal for {Q.no_goal:.2f} of the feasible calib "
+                f"steps; tau = {Q.tau:.0f}; macro-F1 on calib: "
+                + ", ".join(f"{m} {v:.3f}" for m, v in Q.calib.items()) + f" -> **{Q.mode}**")
+            res["chosen"][pool] = dict(mode=Q.mode, calib=Q.calib, tau=Q.tau, tau_entry=Q.tau_entry, no_goal=Q.no_goal)
+            seeds_done.setdefault(c, []).append(sd)
+            h = heads.setdefault(c, {r: {s: [] for s in W4} for r in HEAD_ROWS})
+            for s in W4:
+                for r, P in (("old", Q.labels(s, "abstain")), ("entry", Q.labels(s, "entry")), ("fix", Q.labels(s, Q.mode)),
+                             ("dtw", dropdtw(I[s], fixed[s], p0, False)), ("dtw_once", dropdtw(I[s], fixed[s], p1, True))):
+                    h[r][s].append(P)
+                if (c, sd) == (3, 0) and "sap_perc_bank" in L[s]:
+                    w4 = L[s]["sap_perc_bank"]
+                    say(f"    {np.mean([h['old'][s][-1][k] == v for k, v in w4.items()]):.4f} of its old {s} labels equal "
+                        "the Week 4 row (same goal head, so 1 or close to it)")
 
     policies: Dict[str, Callable] = {"planner": planner_ok}
     for name, d in POLICIES.items():
@@ -270,22 +360,23 @@ def main() -> None:
                 f"{fm(S['false_abstention']['mean'])} | {fm(tn)} |")
 
         say(f"\n## 3. Steps for which perception found no reachable goal, {s}")
-        say("| pool | scene | steps | could be done | realised before | realised after |")
-        say("|---|---|---|---|---|---|")
+        say("| pool | scene | steps | could be done | realised before | by reach cost | calib's choice |")
+        say("|---|---|---|---|---|---|---|")
         for pool, Rg in nogoal.items():
             g = defaultdict(list)
             for x in inst:
-                old, new = L[s][f"sap_perc_{pool}"][x["id"]], L[s][f"sap_perc_{pool}_fix"][x["id"]]
-                for st, r, o, n in zip(x["steps"], Rg[s][x["id"]], old, new):
+                three = zip(*(L[s][f"sap_perc_{pool}{t}"][x["id"]] for t in ("", "_entry", "_fix")))
+                for st, r, labs in zip(x["steps"], Rg[s][x["id"]], three):
                     if not math.isfinite(r):
-                        g[st["grade"]].append((bool(st["planner_success"]), o != "A", n != "A"))
+                        g[st["grade"]].append((bool(st["planner_success"]), *(v != "A" for v in labs)))
             for k, v in sorted(g.items()):
                 t = np.mean(v, 0)
-                out["nogoal"][f"{pool}/{k}"] = dict(n=len(v), feasible=t[0], before=t[1], after=t[2])
-                say(f"| {pool} | {k} | {len(v)} | {t[0]:.2f} | {t[1]:.2f} | {t[2]:.2f} |")
+                out["nogoal"][f"{pool}/{k}"] = dict(n=len(v), feasible=t[0], before=t[1], entry=t[2], chosen=t[3])
+                say(f"| {pool} | {k} | {len(v)} | " + " | ".join(f"{q:.2f}" for q in t) + " |")
 
-        show = [m for m in ("orca_chain", "rule_names", "rule_reach", "sap", "dropdtw_dtheta", "sap_perc_bank",
-                            "sap_perc_bank_fix", "dropdtw_perc_bank_fix") if m in rows]
+        show = [m for m in ("orca_chain", "rule_names", "rule_reach", "sap", "dropdtw_dtheta", "dropdtw_once",
+                            "sap_perc_bank", "sap_perc_bank_entry", "sap_perc_bank_fix", "dropdtw_perc_bank_fix",
+                            "dropdtw_perc_bank_fix_once") if m in rows]
         say(f"\n## 4. The same policy under different labels, {s}")
         say("Handled: done, or rightly dropped. Achieved: of the steps that can be done. Wasted: of the attempts.")
         say("| policy | labels | handled | achieved | wasted | false abstention | missing |")
@@ -300,9 +391,10 @@ def main() -> None:
         say("\nPaired differences (above 0 is better for handled and achieved, below 0 for wasted):")
         say("| policy | comparison | handled | achieved | wasted |")
         say("|---|---|---|---|---|")
-        pairs = [("sap", "orca_chain"), ("sap", "rule_reach"), ("sap", "dropdtw_dtheta"),
-                 ("sap_perc_bank_fix", "orca_chain"), ("sap_perc_bank_fix", "sap_perc_bank"),
-                 ("sap_perc_bank_fix", "rule_names"), ("sap_perc_bank_fix", "rule_reach")]
+        pairs = [("sap", "orca_chain"), ("sap", "rule_reach"), ("sap", "dropdtw_dtheta"), ("sap", "dropdtw_once")]
+        pairs += [(f"sap_perc_bank_{t}", y) for t in ("entry", "fix")
+                  for y in ("orca_chain", "sap_perc_bank", "rule_names", "rule_reach")]
+        pairs += [("sap_perc_bank_fix", "dropdtw_perc_bank_fix_once")]
         for p in policies:
             for x, y in pairs:
                 if x in show and y in show:
@@ -328,6 +420,54 @@ def main() -> None:
             out["tasks"][m] = dict(per_task=dict(zip(tasks, map(float, each))), all=whole, lo=lo, hi=hi, diff_lo=dl, diff_hi=dh)
             say(f"| {NAMES[m]} | " + " | ".join(fm(float(v)) for v in each) + f" | {whole:.3f} | [{lo:.3f}, {hi:.3f}] | "
                 + (f"[{dl:+.3f}, {dh:+.3f}]" if m != ref else "") + " |")
+
+        say(f"\n## 6. Where QAP goes wrong: share of steps realised, per task and scene type, {s}")
+        say("Consumable pairs are left out (one of the two is dropped on purpose). Cost / tau: median, realised if at most 1.")
+        cols = [m for m in ("sap", "sap_perc_bank", "sap_perc_bank_entry", "sap_perc_bank_fix") if m in rows]
+        say("| task | scene | steps | could be done | cost / tau, true goal | " + " | ".join(NAMES[m] for m in cols) + " |")
+        say("|---|---|---|---|---|" + "---|" * len(cols))
+        g = defaultdict(list)
+        for x in inst:
+            for j, st in enumerate(x["steps"]):
+                if not st.get("cap_id"):
+                    g[(st["task"], st["grade"])].append((float(st["planner_success"]), true_cost(st) / tau_true,
+                                                         *(float(L[s][m][x["id"]][j] != "A") for m in cols)))
+        for (t, k), v in sorted(g.items()):
+            v = np.array(v)
+            q = [v[:, 0].mean(), np.median(v[:, 1]), *v[:, 2:].mean(0)]
+            out.setdefault("where", {})[f"{t}/{k}"] = dict(n=len(v), feasible=q[0], cost=q[1], **dict(zip(cols, q[2:])))
+            say(f"| {t} | {k} | {len(v)} | " + " | ".join(f"{z:.2f}" for z in q) + " |")
+
+        if heads:
+            say(f"\n## 7. Perceived intent over the goal heads, {s}")
+            say("Mean over the seeds; the interval resamples the instances, sd is over the seeds. Everything is set on calib "
+                "for each goal head.")
+            ex = [p for p in ("state ACT", "IG DP") if p in policies]
+            say("| contexts | labels | macro-F1 [95% CI] | sd | each seed | false abstention | infeasible steps dropped | "
+                + " | ".join(f"handled ({p})" for p in ex) + " |")
+            say("|---|---|---|---|---|---|---|" + "---|" * len(ex))
+            H = {(c, r): [count(inst, P) for P in h[r][s]] for c, h in heads.items() for r in HEAD_ROWS}
+            for (c, r), cs in H.items():
+                S = B.summary(cs)
+                k = [x.sum(0)[:9].reshape(3, 3) for x in cs]
+                tn = float(np.mean([m[2, 2] / m[2].sum() for m in k]))
+                hd = {p: B.summary([count(inst, P, policies[p]) for P in heads[c][r][s]])["handled"] for p in ex}
+                out.setdefault("heads", {})[f"c{c}/{r}"] = dict(macro_f1=S["macro_f1"], true_abstention=tn, handled=hd,
+                                                                seeds=seeds_done[c],
+                                                                false_abstention=S["false_abstention"]["mean"])
+                say(f"| {c} | {HEAD_ROWS[r]} | {rng_(S['macro_f1'])} | {fm(S['macro_f1']['seed_std'])} | "
+                    + ", ".join(f"{v:.3f}" for v in S["macro_f1"]["seeds"])
+                    + f" | {fm(S['false_abstention']['mean'])} | {fm(tn)} | " + " | ".join(rng_(v) for v in hd.values()) + " |")
+            say("\nPaired differences in macro-F1:")
+            say("| comparison | difference [95% CI] |")
+            say("|---|---|")
+            cmp_ = [((c, "fix"), (c, y)) for c in heads for y in ("old", "dtw", "dtw_once")]
+            cmp_ += [((c, r), (3, r)) for c in (2, 1) for r in ("old", "fix", "entry") if c in heads and 3 in heads]
+            for x, y in cmp_:
+                d = B.diff(H[x], H[y])["macro_f1"]
+                name = f"{x[0]} contexts, {HEAD_ROWS[x[1]]} minus {y[0]} contexts, {HEAD_ROWS[y[1]]}"
+                out["heads"][name] = d
+                say(f"| {name} | {rng_(d, True)} |")
         res["splits"][s] = out
         new = {m: L[s][m] for m in L[s] if m not in W4[s]["labels"]}
         save_json(dict(info=res["chosen"], labels=new), sub("week4") / f"labels_extra_{s}.json")
