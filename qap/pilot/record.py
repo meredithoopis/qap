@@ -273,7 +273,7 @@ def look(a) -> None:
     for t in bad[:6]:
         print(f"    failed in layout {arg}: {t}")
     lay = dict(cand[arg], rate=best, sizes=pr["sizes"], foot=pr["foot"])
-    render = os.environ.get("QAP_RENDER_BACKEND", "") != "none"     # no GPU: no pictures, everything else the same
+    render = os.environ.get("QAP_RENDER_BACKEND", "") != "none"     # pictures need SAPIEN's renderer
     with ctx.Pool(min(a.procs, 8), maxtasksperchild=1) as pool:
         rows = pool.map(_try, [(arg, lay, swap, c, [SEED0 - 90 + swap], render) for c in CONDITIONS for swap in (0, 1)],
                         chunksize=1)

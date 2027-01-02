@@ -3,7 +3,8 @@
 **Question.** Can the current distance model choose between several objects, where a simple "is it in reach?" rule
 cannot? Nothing is trained. PutBox is a calibration task, so no test task is used up.
 
-**Status: static checks, and a scoring test on made-up data. No simulator run yet.**
+**Status: `look` has run on the server; `record` and `score` have not yet.** Every stage needs a GPU, because
+SAPIEN cannot load the robot without a rendering device.
 
 ## The scene
 
@@ -32,14 +33,14 @@ sbatch -J pilot_look --export=ALL,STAGE=look qap/scripts/pilot.sbatch
 ```
 
 It measures the boxes, tries up to 8 layouts with the planner, keeps the best one and draws every condition in
-`qap_runs/pilot/scenes.png`. Without a free GPU add `--gres=none`: the same numbers, no pictures.
+`qap_runs/pilot/scenes.png`.
 **Go on only if** it ends with `layout ... -> .../layout.json`, no line says `UNEXPECTED`, and the pictures look right.
 
 ```bash
-sbatch -J pilot_record --gres=none --export=ALL,STAGE=record qap/scripts/pilot.sbatch
+sbatch -J pilot_record --export=ALL,STAGE=record qap/scripts/pilot.sbatch
 ```
 
-128 scenes: one attempt per box and 4 play episodes each. Needs no GPU. If some scenes fail, submit it again:
+128 scenes: one attempt per box and 4 play episodes each. If some scenes fail, submit it again:
 finished scenes are skipped. After changing the layout, move `qap_runs/pilot/scenes` away first.
 
 ```bash

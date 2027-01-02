@@ -2,10 +2,10 @@
 # Multi-object pilot (PutBox with two boxes), one stage per job. See qap/PILOT_RUN_GUIDE.md.
 #
 #     sbatch -J pilot_look    --export=ALL,STAGE=look    qap/scripts/pilot.sbatch   # layout + pictures: check them first
-#     sbatch -J pilot_record  --export=ALL,STAGE=record  qap/scripts/pilot.sbatch   # planner attempts and play (CPU work)
+#     sbatch -J pilot_record  --export=ALL,STAGE=record  qap/scripts/pilot.sbatch   # planner attempts and play
 #     sbatch -J pilot_score   --export=ALL,STAGE=score   qap/scripts/pilot.sbatch   # current distance model vs. rules
 #
-# look and record also run without a GPU (--gres=none); look then draws no pictures.
+# Every stage needs a GPU: SAPIEN cannot even load the robot without a rendering device.
 # Log: <job-name>_<jobid>.out
 #
 #SBATCH --job-name=qap_pilot
@@ -34,15 +34,14 @@ CALIB=${CALIB:-12}
 DIST=${DIST:-tmd_iqe}            # the finished main model; nothing is trained here
 
 have_gpu() { [[ -n "${CUDA_VISIBLE_DEVICES:-}" && "${CUDA_VISIBLE_DEVICES}" != "NoDevFiles" ]]; }
-have_gpu || export QAP_RENDER_BACKEND=${QAP_RENDER_BACKEND:-none}
+have_gpu || { echo "stage $STAGE needs a GPU: submit without --gres=none"; exit 1; }
 
 echo "$STAGE on $(hostname), job ${SLURM_JOB_ID:-}, $PROCS processes, GPU=${CUDA_VISIBLE_DEVICES:-none}, data root $QAP_DATA_ROOT  $(date)"
 start=$(date +%s)
 case "$STAGE" in
   look)   python -m qap.pilot.record look --procs "$PROCS" ;;
-  record) QAP_RENDER_BACKEND=none python -m qap.pilot.record scenes --seeds "$SEEDS" --procs "$PROCS" ;;
+  record) python -m qap.pilot.record scenes --seeds "$SEEDS" --procs "$PROCS" ;;
   score)
-    have_gpu || { echo "stage score needs a GPU"; exit 1; }
     python -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" \
       || { echo "GPU $CUDA_VISIBLE_DEVICES on $(hostname) cannot be opened; resubmit with --exclude=$(hostname)"; exit 1; }
     python -m qap.pilot.score --ckpt "$QAP_DATA_ROOT/runs/${DIST}_k5/ckpt.pt" --calib "$CALIB" ;;
