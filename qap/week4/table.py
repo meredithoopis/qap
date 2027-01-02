@@ -61,7 +61,11 @@ NAMES = {"sap": "QAP (oracle intent)", "sap_perc_bank": "QAP (perceived, bank)",
          "sap_perc_play": "QAP (perceived, play)", "orca_chain": "ORCA chain (no drops)",
          "dropdtw_dtheta": "Drop-DTW (d_theta, percentile)", "pot": "Partial OT (unordered)",
          "vlm_scene": "VLM chooser", "oracle": "Oracle labels",
-         "rule_names": "Rule: names", "rule_reach": "Rule: names + reach"}
+         "rule_names": "Rule: names", "rule_reach": "Rule: names + reach",
+         "dropdtw_once": "Drop-DTW + used-once rule"}
+# perceived intent over the goal-head seeds (3 contexts per task), from qap.week4.extra
+SEED_ROWS = {"fix": "QAP (perceived, bank, fixed)", "dtw": "Drop-DTW (perceived, bank, same fix)",
+             "dtw_once": "Drop-DTW + used-once rule (perceived, bank, same fix)"}
 
 
 def scene_key(st: Dict) -> str:
@@ -128,6 +132,26 @@ def lookup(table: Dict, key: str) -> Optional[bool]:
     return None if v is None or "success" not in v else bool(v["success"])
 
 
+def seed_row(inst: List[Dict], P: List[Dict], title: str, st_tabs: Dict[str, Dict], boot: int) -> Dict:
+    """One row from the labels of several seeds: means over the seeds, interval over the instances. Only executors with
+    one rollout per scene: gcact / AWR followed the goals of seed 0."""
+    from qap.multistep.evaluate import executor, f1_scores, flat, realise
+    from qap.week5.stats import Boot, count
+
+    def mean(ds: List[Dict]) -> Dict:
+        return {k: float(np.mean([d[k] for d in ds])) for k in ds[0]} | dict(missing=sum(d.get("missing", 0) for d in ds))
+
+    F = Boot(len(inst), boot).summary([count(inst, p) for p in P])["macro_f1"]
+    lab = [flat(inst, p) for p in P]
+    sd = f" ± {F['seed_std']:.3f}" if F["seed_std"] is not None else ""
+    return dict(name=f"{title}, {len(P)} seeds{sd}", macro_f1=F["mean"], macro_f1_seeds=F["seeds"],
+                macro_f1_ci=dict(lo=F["lo"], hi=F["hi"]) if F["lo"] is not None else None,
+                realise_f1=float(np.mean([f1_scores(realise(g), realise(p), classes=("R", "A"))["macro_f1"] for g, p in lab])),
+                planner=mean([executor(inst, p) for p in P]),
+                learned={t: mean([outcomes(inst, p, lambda st, t_=tab: lookup(t_, scene_key(st))) for p in P])
+                         for t, tab in st_tabs.items()})
+
+
 def multistep(split: str, boot: int) -> Optional[Dict]:
     from qap.multistep.evaluate import bootstrap, executor, f1_scores, flat, realise
 
@@ -135,9 +159,9 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
     if not ip.exists() or not lp.exists():
         return None
     inst, L = load_json(ip), load_json(lp)["labels"]
-    xp = sub("week4") / f"labels_extra_{split}.json"          # the two simple rules (qap.week4.extra)
-    if xp.exists():
-        L.update({k: v for k, v in load_json(xp)["labels"].items() if k in ("rule_names", "rule_reach")})
+    xp = sub("week4") / f"labels_extra_{split}.json"          # qap.week4.extra
+    extra = load_json(xp) if xp.exists() else {}
+    L.update({k: v for k, v in extra.get("labels", {}).items() if k in ("rule_names", "rule_reach", "dropdtw_once")})
     ex = {(t, e): (load_json(exec_file(t, e)) if exec_file(t, e).exists() else {}) for t in TIERS for e in EXECUTORS}
     st_tabs = {}
     for title, name in STATE_EXECUTORS.items():
@@ -165,6 +189,10 @@ def multistep(split: str, boot: int) -> Optional[Dict]:
                        macro_f1_ci=bootstrap(inst, preds, n=boot) if boot else None,
                        realise_f1=f1_scores(realise(gt), realise(pr), classes=("R", "A"))["macro_f1"],
                        planner=executor(inst, preds), learned=learned)
+    for r, title in SEED_ROWS.items():
+        P = extra.get("seeds", {}).get(r)
+        if P:
+            rows[f"{r}_seeds"] = seed_row(inst, P, title, st_tabs, boot)
     base = L.get("orca_chain")
     if base is not None:
         for name, title in REALISE_ALL.items():
@@ -296,6 +324,11 @@ def markdown(res: Dict) -> str:
                 L.append(f"| {row['name']} | {f1} | {_f(row['realise_f1'])} | {exn} | {_f(e['intents_achieved'])} | "
                          f"{_f(e['wasted_attempts'])} | {_f(e['false_abstention'])} | {_f(e['faithfulness'])} | "
                          f"{_f(e['instances_fully_achieved'])} | {e.get('missing', '')} |")
+        if any(m.endswith("_seeds") for m in r["rows"]):
+            L += ["", "Rows with seeds: mean over the goal heads trained with 3 contexts per task, ± sd over the seeds; the "
+                  "interval is over the instances. A step for which perception finds no goal is settled by the mode chosen "
+                  "on calib (`week4/EXTRA.md`, part 1). The other two perceived QAP rows use seed 0 alone and drop every "
+                  "such step."]
         L.append("")
     pg = res["per_grade"]
     L += ["## B. IG-Sub success per grade (val + test scenes)", "",

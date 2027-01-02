@@ -745,7 +745,9 @@ sbatch -J w4_extra --gres=none --export=ALL,STAGE=extra qap/scripts/week4.sbatch
 ```
 
 CPU, a few minutes. Needs the labels (step 9) and the perceived costs; trains and rolls out nothing. It writes
-`week4/EXTRA.md`. Run the table (step 14) after it: the two rules then appear in the main table too.
+`week4/EXTRA.md`. Run the table (step 14) after it: the main table then also has the two rules, Drop-DTW with the
+used-once rule, and the fixed perceived rows (QAP and both Drop-DTW versions) averaged over the 3 seeds of the goal head
+with 3 contexts.
 
 - **Perceived QAP, fixed.** When perception finds no reachable goal, the step is no longer dropped at once. It is priced
   by the cost of reaching the object, against a threshold of its own (same alpha): the row "by reach cost". The row

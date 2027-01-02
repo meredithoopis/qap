@@ -26,7 +26,8 @@
 7. The perceived rows for every trained goal head (1, 2, 3 contexts x 3 seeds, Week 5), all settings per goal head on
    calib. Week 4 used one of them (3 contexts, seed 0).
 
--> week4/EXTRA.md, week4/extra.json, week4/labels_extra_<split>.json   (table.py adds the two rules to its table)
+-> week4/EXTRA.md, week4/extra.json, week4/labels_extra_<split>.json   (table.py adds the two rules, Drop-DTW
+   with the used-once rule and the fixed perceived rows, averaged over the seeds with 3 contexts, to its table)
 
     python -m qap.week4.extra [--alpha 0.1 --boot 1000]
 """
@@ -470,7 +471,9 @@ def main() -> None:
                 say(f"| {name} | {rng_(d, True)} |")
         res["splits"][s] = out
         new = {m: L[s][m] for m in L[s] if m not in W4[s]["labels"]}
-        save_json(dict(info=res["chosen"], labels=new), sub("week4") / f"labels_extra_{s}.json")
+        per_seed = {r: heads[3][r][s] for r in ("fix", "dtw", "dtw_once")} if 3 in heads else {}
+        save_json(dict(info=res["chosen"], labels=new, seeds=per_seed, seed_ids=seeds_done.get(3, [])),
+                  sub("week4") / f"labels_extra_{s}.json")
     (sub("week4") / "EXTRA.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     save_json(res, sub("week4") / "extra.json")
     print(f"\n-> {sub('week4') / 'EXTRA.md'}")
